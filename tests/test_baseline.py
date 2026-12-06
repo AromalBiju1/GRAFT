@@ -116,9 +116,7 @@ class TestResponseShape:
 
         seen: list[tuple[Any, ...]] = []
 
-        def spy(
-            request_id: str, query: str, context: list, module_results: list
-        ) -> dict[str, Any]:
+        def spy(request_id: str, query: str, context: list, module_results: list) -> dict[str, Any]:
             seen.append((request_id, query, context, module_results))
             return generation.synthesize(request_id, query, context, module_results)
 

@@ -98,7 +98,11 @@ def logging_config_dict(level: str | int | None = None) -> dict[str, Any]:
         "disable_existing_loggers": False,
         "formatters": {"default": {"format": DEFAULT_FORMAT}},
         "handlers": {
-            "console": {"class": "logging.StreamHandler", "formatter": "default", "stream": "ext://sys.stderr"}
+            "console": {
+                "class": "logging.StreamHandler",
+                "formatter": "default",
+                "stream": "ext://sys.stderr",
+            }
         },
         "root": {"handlers": ["console"], "level": logging.getLevelName(resolve_level(level))},
         "loggers": {name: {"level": "WARNING"} for name in NOISY_LOGGERS},

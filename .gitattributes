@@ -1,0 +1,39 @@
+# Normalize text files to LF in the repository index and working tree across
+# Windows, macOS, and Linux (prevents CRLF noise with Windows core.autocrlf=true
+# and keeps ruff/vite/jsonl consistent across platforms).
+* text=auto eol=lf
+
+# Keep Windows launchers in CRLF even when checked out on Unix; cmd.exe and
+# PowerShell expect native CRLF line endings.
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Explicit LF for scripts, Python, docs, config, and frontend sources.
+*.py text eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.MD text eol=lf
+*.js text eol=lf
+*.jsx text eol=lf
+*.css text eol=lf
+*.json text eol=lf
+*.jsonl text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.txt text eol=lf
+*.html text eol=lf
+.env.example text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# Binary assets must never undergo line-ending translation.
+*.pdf binary
+*.docx binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.gguf binary
+*.db binary
+*.sqlite3 binary

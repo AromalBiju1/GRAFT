@@ -105,14 +105,17 @@ def offline_default(monkeypatch):
     monkeypatch.setattr(detection, "_default_nli_client", client)
 
 
-@pytest.mark.parametrize("label,score,expected", [
-    ("contradiction", 0.9, 1),
-    (" CONTRADICTION ", 0.8, 1),
-    ("contradiction", 0.7, 0),
-    ("contradiction", 0.69, 0),
-    ("entailment", 0.99, 0),
-    ("neutral", 0.99, 0),
-])
+@pytest.mark.parametrize(
+    "label,score,expected",
+    [
+        ("contradiction", 0.9, 1),
+        (" CONTRADICTION ", 0.8, 1),
+        ("contradiction", 0.7, 0),
+        ("contradiction", 0.69, 0),
+        ("entailment", 0.99, 0),
+        ("neutral", 0.99, 0),
+    ],
+)
 def test_nli_threshold_and_labels(label, score, expected):
     client = Mock()
     client.predict.return_value = {"label": label, "score": score}
@@ -134,26 +137,34 @@ def test_nli_threshold_and_labels(label, score, expected):
 def test_nli_evaluates_matching_polarity_in_deterministic_order():
     client = Mock()
     client.predict.return_value = {"label": "contradiction", "score": 0.9}
-    texts = ["The maximum segment size is 1460 bytes.",
-             "The maximum segment size is 1500 bytes.",
-             "The maximum segment size is 9000 bytes."]
+    texts = [
+        "The maximum segment size is 1460 bytes.",
+        "The maximum segment size is 1500 bytes.",
+        "The maximum segment size is 9000 bytes.",
+    ]
     context = [passage(str(i), text, 0.9) for i, text in enumerate(texts)]
     result = ContradictionDetectionModule(client)(REQUEST_ID, "conflicts?", context)
     assert len(result.result["conflicts"]) == 3
     assert [call.args for call in client.predict.call_args_list] == [
-        (texts[0], texts[1]), (texts[0], texts[2]), (texts[1], texts[2])]
+        (texts[0], texts[1]),
+        (texts[0], texts[2]),
+        (texts[1], texts[2]),
+    ]
 
 
 def test_no_candidates_does_not_call_nli():
     client = Mock()
-    context = [passage("a", "TCP congestion control uses slow start.", 0.9),
-               passage("b", "The garden needs watering every morning.", 0.9)]
+    context = [
+        passage("a", "TCP congestion control uses slow start.", 0.9),
+        passage("b", "The garden needs watering every morning.", 0.9),
+    ]
     ContradictionDetectionModule(client)(REQUEST_ID, "conflicts?", context)
     client.predict.assert_not_called()
 
 
-@pytest.mark.parametrize("error", [NLIUnavailableError("offline"), ImportError("missing"),
-                                  OSError("unavailable")])
+@pytest.mark.parametrize(
+    "error", [NLIUnavailableError("offline"), ImportError("missing"), OSError("unavailable")]
+)
 def test_unavailable_client_preserves_fallback(error):
     client = Mock()
     client.predict.side_effect = error
@@ -169,17 +180,23 @@ def test_programming_errors_are_not_hidden():
     client = Mock()
     client.predict.side_effect = TypeError("bug")
     with pytest.raises(TypeError, match="bug"):
-        ContradictionDetectionModule(client)(REQUEST_ID, "conflicts?", [
-            passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)])
+        ContradictionDetectionModule(client)(
+            REQUEST_ID,
+            "conflicts?",
+            [passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)],
+        )
 
 
-@pytest.mark.parametrize("label,id2label,expected", [
-    ("CONTRADICTION", {}, "contradiction"),
-    ("Entailment", {}, "entailment"),
-    ("NEUTRAL", {}, "neutral"),
-    ("LABEL_2", {2: "CONTRADICTION"}, "contradiction"),
-    ("label_1", {"1": "ENTAILMENT"}, "entailment"),
-])
+@pytest.mark.parametrize(
+    "label,id2label,expected",
+    [
+        ("CONTRADICTION", {}, "contradiction"),
+        ("Entailment", {}, "entailment"),
+        ("NEUTRAL", {}, "neutral"),
+        ("LABEL_2", {2: "CONTRADICTION"}, "contradiction"),
+        ("label_1", {"1": "ENTAILMENT"}, "entailment"),
+    ],
+)
 def test_pipeline_is_lazy_cached_and_uses_text_pairs(monkeypatch, label, id2label, expected):
     classifier = Mock(return_value=[{"label": label, "score": 0.92}])
     classifier.model.config.id2label = id2label
@@ -194,8 +211,15 @@ def test_pipeline_is_lazy_cached_and_uses_text_pairs(monkeypatch, label, id2labe
     assert classifier.call_args_list[0].kwargs == {"truncation": True}
 
 
-@pytest.mark.parametrize("error", [ImportError("missing"), OSError("offline"),
-                                  RuntimeError("backend"), ValueError("model unavailable")])
+@pytest.mark.parametrize(
+    "error",
+    [
+        ImportError("missing"),
+        OSError("offline"),
+        RuntimeError("backend"),
+        ValueError("model unavailable"),
+    ],
+)
 def test_initialization_failure_is_cached(monkeypatch, error):
     factory = Mock(side_effect=error)
     monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(pipeline=factory))
@@ -214,10 +238,14 @@ def test_transformers_import_failure(monkeypatch):
 
 def test_inference_failure_uses_heuristic(monkeypatch):
     classifier = Mock(side_effect=RuntimeError("inference unavailable"))
-    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
-        pipeline=Mock(return_value=classifier)))
-    result = ContradictionDetectionModule(TransformersNLIClient())(REQUEST_ID, "conflicts?", [
-        passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)])
+    monkeypatch.setitem(
+        sys.modules, "transformers", SimpleNamespace(pipeline=Mock(return_value=classifier))
+    )
+    result = ContradictionDetectionModule(TransformersNLIClient())(
+        REQUEST_ID,
+        "conflicts?",
+        [passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)],
+    )
     assert result.result["conflicts"][0]["signal"] == "negation_mismatch"
 
 
@@ -230,18 +258,21 @@ def test_unknown_numeric_label_is_not_guessed():
 def test_invalid_scores_use_fallback(score):
     client = Mock()
     client.predict.return_value = {"label": "contradiction", "score": score}
-    result = ContradictionDetectionModule(client)(REQUEST_ID, "conflicts?", [
-        passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)])
+    result = ContradictionDetectionModule(client)(
+        REQUEST_ID,
+        "conflicts?",
+        [passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)],
+    )
     assert result.result["conflicts"][0]["signal"] == "negation_mismatch"
-
 
 
 def test_full_text_is_used_but_evidence_stays_truncated():
     text = AGREEING_A * 10
     client = Mock()
     client.predict.return_value = {"label": "contradiction", "score": 0.9}
-    result = ContradictionDetectionModule(client)(REQUEST_ID, "conflicts?", [
-        passage("a", text, 0.9), passage("b", CONTRADICTING_B, 0.9)])
+    result = ContradictionDetectionModule(client)(
+        REQUEST_ID, "conflicts?", [passage("a", text, 0.9), passage("b", CONTRADICTING_B, 0.9)]
+    )
     client.predict.assert_called_once_with(text, CONTRADICTING_B)
     assert result.result["conflicts"][0]["passage_a"]["text"] == text[:400]
 
@@ -253,13 +284,19 @@ def test_mixed_nli_and_fallback_results():
         NLIUnavailableError("offline"),
         {"label": "contradiction", "score": 0.95},
     ]
-    result = ContradictionDetectionModule(client)(REQUEST_ID, "conflicts?", [
-        passage("a", AGREEING_A, 0.9),
-        passage("b", AGREEING_A, 0.9),
-        passage("c", CONTRADICTING_B, 0.9),
-    ])
+    result = ContradictionDetectionModule(client)(
+        REQUEST_ID,
+        "conflicts?",
+        [
+            passage("a", AGREEING_A, 0.9),
+            passage("b", AGREEING_A, 0.9),
+            passage("c", CONTRADICTING_B, 0.9),
+        ],
+    )
     assert [c["signal"] for c in result.result["conflicts"]] == [
-        "negation_mismatch", "nli_contradiction"]
+        "negation_mismatch",
+        "nli_contradiction",
+    ]
     assert result.metadata["nli_pairs"] == 2
     assert result.metadata["fallback_pairs"] == 1
     assert "NLI with heuristic fallback" in result.result["summary"]

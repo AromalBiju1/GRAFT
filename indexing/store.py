@@ -1,6 +1,5 @@
 """Persist embedded RAPTOR tree nodes through the vector-store wrapper."""
 
-
 from indexing.tree_node import TreeNode
 from indexing.vector_store import ChromaVectorStore
 

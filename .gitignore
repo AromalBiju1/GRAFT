@@ -222,12 +222,25 @@ __marimo__/
 # Local ChromaDB persistence
 .graft/
 
+# Uploaded runtime files
+data/uploads/
+
+# KDE folder metadata
+.directory
+
 # Frontend dependencies and build output
 node_modules/
 frontend/dist/
+frontend/vite.local.config.js
 db/graft_logs.db
+db/graft_logs.db-*
 
 # Benchmark run output. `--output` is caller-chosen; a run's numbers are not a
 # committed fixture, and a stale committed run invites quoting numbers that no
 # longer reproduce.
 results.json
+
+# Local GGUF models used by the dev launcher. Drop a model here or point
+# LLAMACPP_MODEL_PATH at one elsewhere; model weights do not belong in git.
+models/*
+!models/.gitkeep

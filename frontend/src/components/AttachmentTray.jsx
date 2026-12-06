@@ -1,27 +1,32 @@
 import { fmtSize } from "../api";
 
-const kind = (t) => (t.includes("pdf") ? "PDF" : t.includes("word") ? "DOCX" : "TXT");
-
-export default function AttachmentTray({ files, progress, onRemove }) {
+export default function AttachmentTray({ files, onRemove }) {
   if (!files.length) return null;
+
   return (
-    <ul className="tray" aria-label="Attached files">
+    <ul className="attachment-tray" aria-label="Attached files">
       {files.map((f) => (
-        <li key={f.id} className={`chip ${f.state}`}>
-          <span className="chip-icon">{kind(f.file.type)}</span>
-          <span className="chip-meta">
-            <strong title={f.file.name}>{f.file.name}</strong>
-            <small>{fmtSize(f.file.size)} · {f.file.type || "unknown"}</small>
-            {f.state === "uploading" && (
-              <progress max="100" value={progress} aria-label={`Uploading ${f.file.name}`} />
-            )}
-            {f.state === "processing" && <small>Reading document…</small>}
-            {f.state === "ready" && <small>Ready</small>}
+        <li key={f.id} className={`attachment-pill ${f.state}`}>
+          <span className="attachment-name" title={f.file?.name}>
+            {f.file?.name}
           </span>
-          {f.state === "queued" && (
-            <button className="chip-x" onClick={() => onRemove(f.id)} aria-label={`Remove ${f.file.name}`}>×</button>
+          <span className="attachment-status">
+            {f.state === "uploading" && `${f.progress ?? 0}%`}
+            {(f.state === "queued" || f.state === "uploaded") && "Queued…"}
+            {(f.state === "processing" || f.state === "parsing") && "Indexing…"}
+            {f.state === "ready" && fmtSize(f.file?.size || 0)}
+            {f.state === "failed" && (f.error || "Failed")}
+          </span>
+          {["queued", "ready", "failed"].includes(f.state) && (
+            <button
+              type="button"
+              className="attachment-remove"
+              onClick={() => onRemove(f.id)}
+              aria-label={`Remove ${f.file?.name}`}
+            >
+              ×
+            </button>
           )}
-          {f.state === "uploading" && <span className="pct">{progress}%</span>}
         </li>
       ))}
     </ul>
