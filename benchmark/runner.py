@@ -1113,12 +1113,15 @@ def _resolve_llm_client(candidate: Any) -> Callable[[str], str] | None:
             # other reasons (e.g. a class instance). Strings are never clients.
             def _gen(prompt: str) -> str:
                 return generate(prompt)  # type: ignore[call-arg]
+
             return _gen
         return candidate  # type: ignore[return-value]
     generate = getattr(candidate, "generate", None)
     if callable(generate):
+
         def _gen(prompt: str) -> str:
             return generate(prompt)  # type: ignore[call-arg]
+
         return _gen
     return None
 
@@ -1187,9 +1190,11 @@ def _default_judge_client() -> Callable[[str], str] | None:
         from config import settings
     except Exception:
         return None
-    provider = str(
-        getattr(settings, "judge_provider", getattr(settings, "llm_provider", "gemini"))
-    ).strip().lower()
+    provider = (
+        str(getattr(settings, "judge_provider", getattr(settings, "llm_provider", "gemini")))
+        .strip()
+        .lower()
+    )
     # alias support
     for attr in ("judge_llm_provider", "llm_judge_provider", "evaluation_provider"):
         val = getattr(settings, attr, None)

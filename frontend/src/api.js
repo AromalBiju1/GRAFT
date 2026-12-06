@@ -1,13 +1,25 @@
-const BASE_URL = import.meta.env.VITE_API_URL ?? "";
+const BASE_URL = import.meta.env?.VITE_API_URL ?? "";
 
 export const ACCEPT = ".pdf,.docx,.txt";
-export const MAX_MB = 10;
+export const MAX_MB = 100;
+
+export async function fetchHealth() {
+  const res = await fetch(`${BASE_URL}/health`);
+  if (!res.ok) return null;
+  return res.json();
+}
 const OK = [
   "application/pdf",
+  "application/x-pdf",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "text/plain",
 ];
 const ALLOWED_EXTS = [".pdf", ".docx", ".txt"];
+
+export function getExtension(name = "") {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot).toLowerCase() : "";
+}
 
 export function uploadFile(file, onProgress) {
   return new Promise((resolve, reject) => {
@@ -41,7 +53,7 @@ export function uploadFile(file, onProgress) {
   });
 }
 
-export async function pollFileStatus(fid, maxAttempts = 60, intervalMs = 500) {
+export async function pollFileStatus(fid, maxAttempts = 120, intervalMs = 500) {
   for (let i = 0; i < maxAttempts; i++) {
     const res = await fetch(`${BASE_URL}/api/files/${fid}`);
     if (!res.ok) {
@@ -63,10 +75,10 @@ export function sendChat({ prompt, fileIds = [], onEvent, onError, onDone }) {
   let buf = "";
 
   const parse = () => {
-    buf += xhr.responseText.slice(seen);
+    buf += xhr.responseText.slice(seen).replace(/\r\n/g, "\n");
     seen = xhr.responseText.length;
     const parts = buf.split("\n\n");
-    buf = parts.pop();
+    buf = parts.pop() ?? "";
     for (const p of parts) {
       const ev = /^event: (.+)$/m.exec(p)?.[1];
       const dataStr = /^data: (.+)$/m.exec(p)?.[1];
@@ -99,25 +111,30 @@ export function sendChat({ prompt, fileIds = [], onEvent, onError, onDone }) {
     onError("Can't reach the server. Check your connection and try again.");
     onDone();
   };
-  xhr.onabort = onDone;
+  xhr.onabort = () => onDone({ aborted: true });
   xhr.send(JSON.stringify({ prompt, file_ids: fileIds }));
 
   return () => xhr.abort();
 }
 
-// Returns { accepted, errors } so the UI can show why a file was refused.
-export function validate(list, existing) {
+export function validate(list, existing = [], maxMb = MAX_MB) {
   const accepted = [];
   const errors = [];
   for (const file of list) {
-    const ext = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
-    const isAllowedType = OK.includes(file.type) || ALLOWED_EXTS.includes(ext);
+    const ext = getExtension(file.name);
+    const isAllowedType =
+      ALLOWED_EXTS.includes(ext) &&
+      (!file.type || OK.includes(file.type) || file.type === "application/octet-stream");
 
     if (!isAllowedType) {
       errors.push(`${file.name}: use PDF, DOCX or TXT.`);
-    } else if (file.size > MAX_MB * 2 ** 20) {
-      errors.push(`${file.name}: larger than ${MAX_MB} MB.`);
-    } else if (existing.some((e) => e.file?.name === file.name && e.file?.size === file.size)) {
+    } else if (file.size > maxMb * 2 ** 20) {
+      errors.push(`${file.name}: larger than ${maxMb} MB.`);
+    } else if (
+      existing.some(
+        (e) => e.state !== "failed" && e.file?.name === file.name && e.file?.size === file.size
+      )
+    ) {
       continue;
     } else {
       accepted.push({ id: crypto.randomUUID(), file, state: "queued" });

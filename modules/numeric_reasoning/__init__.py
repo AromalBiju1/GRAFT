@@ -675,9 +675,7 @@ def _operation(query: str) -> str:
 
 
 def _query_mentions_years(query: str, terms: set[str]) -> bool:
-    return "year" in query.lower() or any(
-        re.fullmatch(r"(?:19|20)\d{2}", term) for term in terms
-    )
+    return "year" in query.lower() or any(re.fullmatch(r"(?:19|20)\d{2}", term) for term in terms)
 
 
 def _query_term_position(query: str, term: str) -> int:
@@ -743,14 +741,11 @@ def _select_for_operation(
             matched = non_years
     elif operation == "difference":
         if _query_mentions_years(query, terms):
-            year_terms = {
-                term for term in terms if re.fullmatch(r"(?:19|20)\d{2}", term)
-            }
+            year_terms = {term for term in terms if re.fullmatch(r"(?:19|20)\d{2}", term)}
             year_matches = [
                 mention
                 for mention in matched
-                if mention.kind == "year"
-                and mention.raw.strip("()$€£₹¥,.") in year_terms
+                if mention.kind == "year" and mention.raw.strip("()$€£₹¥,.") in year_terms
             ]
             if year_matches:
                 matched = year_matches

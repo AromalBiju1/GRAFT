@@ -80,8 +80,21 @@ pip install -e ".[dev]"
 pip install ruff
 ```
 
-If you cannot modify the environment, use the binary that matches your install
-(for example `~/.local/bin/ruff`).
+If you cannot modify the environment or `Scripts` is not on `PATH` (common on
+Windows), invoke Ruff as a module:
+
+```bash
+python -m ruff check .
+python -m ruff format --check .
+```
+
+If you cloned on Windows before `.gitattributes` enforced LF line endings and see
+unexpected line-ending diffs in `git` or `ruff`, normalize the working tree with:
+
+```powershell
+git add --renormalize .
+git checkout -- .
+```
 
 ### `ModuleNotFoundError: No module named 'api'`
 

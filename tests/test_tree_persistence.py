@@ -30,18 +30,27 @@ class TreePersistenceTests(unittest.TestCase):
     def make_tree(self) -> list[TreeNode]:
         return [
             TreeNode(
-                node_id="leaf_1", text="First chunk", level=0,
-                embedding=[1.0, 0.0], parent_id="summary",
+                node_id="leaf_1",
+                text="First chunk",
+                level=0,
+                embedding=[1.0, 0.0],
+                parent_id="summary",
                 metadata={"document_id": "doc_001", "nested": {"page": 1}},
             ),
             TreeNode(
-                node_id="leaf_2", text="Second chunk", level=0,
-                embedding=[0.9, 0.1], parent_id="summary",
+                node_id="leaf_2",
+                text="Second chunk",
+                level=0,
+                embedding=[0.9, 0.1],
+                parent_id="summary",
                 metadata={"document_id": "doc_001"},
             ),
             TreeNode(
-                node_id="summary", text="Summary text", level=1,
-                embedding=[0.8, 0.2], child_ids=["leaf_1", "leaf_2"],
+                node_id="summary",
+                text="Summary text",
+                level=1,
+                embedding=[0.8, 0.2],
+                child_ids=["leaf_1", "leaf_2"],
                 metadata={"document_id": "doc_001"},
             ),
         ]
@@ -57,14 +66,17 @@ class TreePersistenceTests(unittest.TestCase):
         for node in nodes:
             record = records[node.node_id]
             self.assertEqual(record["text"], node.text)
-            self.assertEqual(record["metadata"], {
-                "node_id": node.node_id,
-                "document_id": "doc_001",
-                "level": node.level,
-                "node_type": "summary" if node.node_id == "summary" else "leaf",
-                "parent_id": "" if node.node_id == "summary" else "summary",
-                "child_ids": "leaf_1,leaf_2" if node.node_id == "summary" else "",
-            })
+            self.assertEqual(
+                record["metadata"],
+                {
+                    "node_id": node.node_id,
+                    "document_id": "doc_001",
+                    "level": node.level,
+                    "node_type": "summary" if node.node_id == "summary" else "leaf",
+                    "parent_id": "" if node.node_id == "summary" else "summary",
+                    "child_ids": "leaf_1,leaf_2" if node.node_id == "summary" else "",
+                },
+            )
             self.assertIsInstance(record["metadata"]["level"], int)
         self.assertEqual(nodes[0].metadata["nested"], {"page": 1})
 
@@ -81,8 +93,11 @@ class TreePersistenceTests(unittest.TestCase):
         node = self.make_tree()[0]
         persist_tree_nodes([node], self.store)
         replacement = TreeNode(
-            node_id=node.node_id, text="Updated summary", level=1,
-            embedding=[0.0, 1.0], child_ids=["child"],
+            node_id=node.node_id,
+            text="Updated summary",
+            level=1,
+            embedding=[0.0, 1.0],
+            child_ids=["child"],
             metadata={"document_id": "doc_002"},
         )
         persist_tree_nodes([replacement], self.store)
@@ -92,24 +107,37 @@ class TreePersistenceTests(unittest.TestCase):
         self.assertEqual(results[0]["chunk_id"], node.node_id)
         self.assertEqual(results[0]["text"], "Updated summary")
         self.assertAlmostEqual(results[0]["distance"], 0.0)
-        self.assertEqual(results[0]["metadata"], {
-            "node_id": node.node_id, "document_id": "doc_002", "level": 1,
-            "node_type": "summary", "parent_id": "", "child_ids": "child",
-        })
+        self.assertEqual(
+            results[0]["metadata"],
+            {
+                "node_id": node.node_id,
+                "document_id": "doc_002",
+                "level": 1,
+                "node_type": "summary",
+                "parent_id": "",
+                "child_ids": "child",
+            },
+        )
 
     def test_invalid_document_id_preserves_wrapper_validation(self) -> None:
         for metadata in [{}, {"document_id": ""}, {"document_id": "   "}]:
             with self.subTest(metadata=metadata):
                 node = TreeNode(
-                    node_id="leaf", text="Chunk", level=0,
-                    embedding=[1.0, 0.0], metadata=metadata,
+                    node_id="leaf",
+                    text="Chunk",
+                    level=0,
+                    embedding=[1.0, 0.0],
+                    metadata=metadata,
                 )
                 with self.assertRaisesRegex(ValueError, "document_id must be a non-empty string"):
                     persist_tree_nodes([node], self.store)
 
     def test_higher_level_node_without_children_uses_is_leaf(self) -> None:
         node = TreeNode(
-            node_id="unlinked", text="Text", level=1, embedding=[1.0, 0.0],
+            node_id="unlinked",
+            text="Text",
+            level=1,
+            embedding=[1.0, 0.0],
             metadata={"document_id": "doc_001"},
         )
         persist_tree_nodes([node], self.store)

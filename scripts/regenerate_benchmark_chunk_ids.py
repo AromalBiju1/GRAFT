@@ -6,6 +6,7 @@ document_id is the sample document's stem. The evidence coordinates below are
 the labelled (document, chunk_index) pairs; re-running this script rewrites
 the IDs from them instead of leaving hand-written hashes in the dataset.
 """
+
 from __future__ import annotations
 
 import argparse

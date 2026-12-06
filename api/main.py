@@ -20,21 +20,20 @@ from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 import generation
-from api.query_runner import MODULE_REGISTRY, execute_query
+from api.query_runner import MODULE_REGISTRY, execute_query, to_evidence_dicts
 from api.routes.analytics import router as analytics_router
+from api.routes.indexing import _build_levels_dict, _sanitize_document_id, _unique_document_id
 from api.schemas import EvidenceItem, HealthResponse, QueryRequest, QueryResponse
+from api.uploads import _sniff_ok, effective_max_upload_mb, ensure_upload_dir
 from api.uploads import router as uploads_router
 from config import settings
+from db.logger import init_db, mark_stale_uploads_failed
 from embeddings import active_provider, collection_name, embed_text, embedding_dim
 from indexing.config import MAX_DOCUMENT_ID_LENGTH
 from indexing.pipeline import build_tree, index_document, persist_tree_nodes
 from logging_config import configure_logging
 from vector_store import ChromaVectorStore
 from version import __version__
-
-# Handle both patch styles (generation.create_llm_client and api.main.create_llm_client).
-create_llm_client = generation.create_llm_client
-_original_create_llm_client = generation.create_llm_client
 
 logger = logging.getLogger(__name__)
 
@@ -43,14 +42,8 @@ def _build_llm_client() -> Any | None:
     """Build an optional LLM client, falling back to None on any failure."""
     if not getattr(settings, "llm_enabled", False):
         return None
-    original = _original_create_llm_client
-    module_factory = globals().get("create_llm_client", original)
-    if module_factory is not original and callable(module_factory):
-        factory = module_factory
-    else:
-        factory = getattr(generation, "create_llm_client", original)
     try:
-        return factory()
+        return generation.create_llm_client()
     except Exception as exc:  # missing provider/key/sdk -> deterministic fallback
         logger.warning(
             "LLM client unavailable (%s: %s); using deterministic fallback.",
@@ -58,6 +51,7 @@ def _build_llm_client() -> Any | None:
             exc,
         )
         return None
+
 
 #: Upload-specific chunking. Smaller than the indexing default so freshly
 #: uploaded PDFs produce useful leaf granularity without a re-index.
@@ -67,6 +61,7 @@ UPLOAD_CLUSTER_SIZE = 4
 
 # MODULE_REGISTRY is re-exported from api.query_runner for backwards compatibility
 __all__ = ["MODULE_REGISTRY", "app"]
+
 
 def _warmup() -> None:
     """Load the embedder and open the Chroma collection before serving traffic.
@@ -97,6 +92,9 @@ def _warmup() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     configure_logging()
+    ensure_upload_dir()
+    init_db()
+    mark_stale_uploads_failed()
     if settings.warmup_on_startup:
         _warmup()
     yield
@@ -167,17 +165,16 @@ def _embed_query_stub(query: str) -> list[float]:
 
 def _to_evidence_items(evidence: list[dict[str, Any]]) -> list[EvidenceItem]:
     items: list[EvidenceItem] = []
-    for ev in evidence:
-        meta = ev.get("metadata") or {}
+    for ev in to_evidence_dicts(evidence):
         items.append(
             EvidenceItem(
-                source=meta.get("source") or ev.get("source"),
-                page=meta.get("page") or ev.get("page"),
-                chunk_id=ev.get("chunk_id") or meta.get("chunk_id"),
-                node_id=meta.get("node_id") or ev.get("node_id"),
-                level=meta.get("level") if isinstance(meta.get("level"), int) else ev.get("level"),
+                source=ev.get("source"),
+                page=ev.get("page"),
+                chunk_id=ev.get("chunk_id"),
+                node_id=ev.get("node_id"),
+                level=ev.get("level"),
                 score=ev.get("score"),
-                text=(ev.get("text") or "")[:600] if ev.get("text") else None,
+                text=ev.get("text"),
             )
         )
     return items
@@ -200,6 +197,7 @@ def health() -> HealthResponse:
         llm_available=llm_in_use,
         llm_used=llm_in_use,
         llm_provider=(getattr(settings, "llm_provider", None) or None) if llm_in_use else None,
+        max_upload_mb=effective_max_upload_mb(),
     )
 
 
@@ -242,6 +240,7 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
         # --- Multipart branch: file uploads ---
         form = await request.form()
         upload_files: list[UploadFile] = []
+
         # Robust detection: starlette stores files as UploadFile-like objects;
         # fastapi.UploadFile may not be identical to starlette's, so use duck typing.
         def _is_file_like(obj: object) -> bool:
@@ -285,30 +284,8 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
 
         # Lazy import to avoid circular deps at startup
         import tempfile
-        from collections import Counter
 
         from indexing.ingest import parse_document
-
-        def _sanitize(filename: str) -> str:
-            stem = Path(filename).stem or "doc_001"
-            s = re.sub(r"[^a-zA-Z0-9_-]", "_", stem).strip("_")
-            return s[:MAX_DOCUMENT_ID_LENGTH] or "doc_001"
-
-        def _levels(nodes: list[Any]) -> dict[str, int]:
-            if not nodes:
-                return {}
-            max_lvl = max(n.level for n in nodes)
-            cnt = Counter(n.level for n in nodes)
-            out: dict[str, int] = {}
-            for lvl in sorted(cnt):
-                if lvl == 0:
-                    label = f"{lvl}_leaf"
-                elif lvl == max_lvl and max_lvl > 0:
-                    label = f"{lvl}_root"
-                else:
-                    label = f"{lvl}_summary"
-                out[label] = cnt[lvl]
-            return out
 
         all_nodes: list[Any] = []
         document_ids: list[str] = []
@@ -317,20 +294,35 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
             tmp_path = Path(tmpdir)
             for uf in upload_files:
                 assert uf.filename is not None
-                doc_id = _sanitize(uf.filename)
-                base = doc_id
-                suffix = 1
-                while doc_id in document_ids:
-                    doc_id = f"{base}_{suffix}"
-                    suffix += 1
+                doc_id = _unique_document_id(_sanitize_document_id(uf.filename), document_ids)
                 document_ids.append(doc_id)
 
                 ext = Path(uf.filename).suffix.lower()
                 tmp_file = tmp_path / f"{doc_id}{ext}"
-                content = await uf.read()
-                if not content:
+                limit_mb = effective_max_upload_mb()
+                limit_bytes = limit_mb * 1024 * 1024
+                size = 0
+                head = bytearray()
+                with tmp_file.open("wb") as out:
+                    while chunk := await uf.read(1024 * 1024):
+                        if len(head) < 65536:
+                            head.extend(chunk[: 65536 - len(head)])
+                        size += len(chunk)
+                        if size > limit_bytes:
+                            out.close()
+                            tmp_file.unlink(missing_ok=True)
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"File {uf.filename} is larger than {limit_mb} MB",
+                            )
+                        out.write(chunk)
+                if size == 0:
                     raise HTTPException(status_code=422, detail=f"File {uf.filename} is empty")
-                tmp_file.write_bytes(content)
+                if not _sniff_ok(bytes(head), ext):
+                    raise HTTPException(
+                        status_code=415,
+                        detail=f"File {uf.filename} content does not match its extension",
+                    )
 
                 try:
                     text = parse_document(tmp_file)
@@ -353,6 +345,7 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
                     chunk_size=UPLOAD_CHUNK_SIZE_TOKENS,
                     chunk_overlap=UPLOAD_CHUNK_OVERLAP_TOKENS,
                     cluster_size=UPLOAD_CLUSTER_SIZE,
+                    embedding_fn=embed_text,
                 )
                 if not nodes:
                     raise HTTPException(
@@ -374,7 +367,7 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
             "total_chunks": total_chunks,
             "tree_stats": {
                 "total_nodes": len(all_nodes),
-                "levels": _levels(all_nodes),
+                "levels": _build_levels_dict(all_nodes),
             },
         }
 
@@ -394,14 +387,23 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
     if not isinstance(document_id, str) or not document_id.strip():
         raise HTTPException(status_code=422, detail="document_id must be a non-empty string")
 
-    nodes = index_document(text, document_id=document_id, source=source)
+    safe_doc_id = re.sub(r"[^a-zA-Z0-9_-]", "_", document_id).strip("_")[:MAX_DOCUMENT_ID_LENGTH]
+    if not safe_doc_id:
+        raise HTTPException(
+            status_code=422, detail="document_id must contain alphanumeric characters"
+        )
+
+    nodes = index_document(text, document_id=safe_doc_id, source=source)
     return {
-        "document_id": document_id,
+        "document_id": safe_doc_id,
         "nodes_indexed": len(nodes),
         "nodes": [n.to_dict() for n in nodes[:20]],
     }
+
+
 app.include_router(uploads_router)
 app.include_router(analytics_router)
+
 
 def main() -> None:  # pragma: no cover
     import uvicorn
@@ -412,3 +414,7 @@ def main() -> None:  # pragma: no cover
         port=settings.api_port,
         reload=settings.api_reload,
     )
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

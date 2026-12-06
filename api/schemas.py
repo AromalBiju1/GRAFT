@@ -50,6 +50,7 @@ class HealthResponse(BaseModel):
     llm_available: bool = False
     llm_used: bool = False
     llm_provider: str | None = None
+    max_upload_mb: int = 100
 
 
 class ErrorResponse(BaseModel):

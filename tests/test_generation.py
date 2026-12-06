@@ -244,10 +244,7 @@ class TestLLMSynthesis:
         assert "retrieved context" in prompt
 
     def test_prompt_budget_drops_modules_when_compaction_is_not_enough(self) -> None:
-        modules = [
-            {"module": f"m{i}", "confidence": 0.5, "result": "x" * 2000}
-            for i in range(20)
-        ]
+        modules = [{"module": f"m{i}", "confidence": 0.5, "result": "x" * 2000} for i in range(20)]
 
         prompt = build_prompt("q", [], modules, max_chars=600)
 
@@ -383,7 +380,9 @@ class TestProviderFactory:
                     chat=SimpleNamespace(
                         completions=SimpleNamespace(
                             create=Mock(
-                                return_value=SimpleNamespace(choices=[SimpleNamespace(message=message)])
+                                return_value=SimpleNamespace(
+                                    choices=[SimpleNamespace(message=message)]
+                                )
                             )
                         )
                     )

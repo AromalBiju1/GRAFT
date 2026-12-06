@@ -549,9 +549,16 @@ curl 'http://127.0.0.1:8000/analytics/slow?threshold_ms=100&limit=20'
 |---|---|---|
 | `threshold_ms` | 1000 | >= 0 |
 | `limit` | 100 | 1..1000 |
+| `system` | `graft` | `graft`, `baseline`, or `all` |
 
 Returns `{queries, count, threshold_ms}`. Each entry has the same shape as
 `/analytics/queries`; there is no `limit` field in this response.
+
+### `PATCH /analytics/queries/{log_id}/accuracy`
+
+Body: `{"accuracy_flag": "correct" | "incorrect" | "unscored"}`. Updates the
+recorded accuracy label for `log_id`, returning 404 when `log_id` does not
+exist and 422 for invalid values.
 
 ---
 
@@ -593,7 +600,7 @@ There is no `/query`, `/api/files`, `/api/chat`, or `/analytics` in this app.
 | Path | Status |
 |---|---|
 | `POST /baseline/query` | Mentioned in `api/main.py`'s docstring, not implemented. Use `baseline.run_baseline()` or the benchmark CLI. |
-| `POST /chat` (no prefix) | Only in the unmounted `backend/api/uploads.py`. The mounted route is `/api/chat`. |
+| `POST /chat` (no prefix) | Removed (previously only in unmounted `backend/api/uploads.py`). The mounted route is `/api/chat`. |
 | `GET /chat` | Not implemented. |
 | `POST /query/stream` | Not implemented. `/query` is a normal JSON response. |
 

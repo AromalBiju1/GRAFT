@@ -32,6 +32,7 @@ SAMPLE_TEXT = (
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setattr(settings, "embedding_provider", "stub")
     monkeypatch.setattr(settings, "chroma_path", tmp_path / "chroma")
+    monkeypatch.setattr(settings, "db_path", tmp_path / "logs.db")
     monkeypatch.setattr(settings, "warmup_on_startup", False)
     # Session model cache is preserved (see tests/conftest.py, issue #69).
     yield TestClient(api_main.app)
@@ -169,3 +170,54 @@ class TestIndexEndpoint:
     )
     def test_invalid_index_payloads_are_rejected(self, client: TestClient, payload: dict) -> None:
         assert client.post("/index", json=payload).status_code == 422
+
+    def test_json_index_sanitizes_path_like_document_id(self, client: TestClient) -> None:
+        response = client.post(
+            "/index", json={"text": SAMPLE_TEXT, "document_id": "/../evil", "source": "s.md"}
+        )
+        assert response.status_code == 200
+        assert response.json()["document_id"] == "evil"
+
+    def test_multipart_index_rejects_spoofed_pdf(self, client: TestClient) -> None:
+        response = client.post(
+            "/index",
+            files={"files": ("fake.pdf", b"not a real pdf", "application/pdf")},
+        )
+        assert response.status_code == 415
+
+    def test_multipart_index_uses_configured_embedder_not_16d_stub(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import io
+
+        from docx import Document
+
+        import indexing.pipeline as indexing_pipeline
+        from api import main as api_main
+
+        called: list[str] = []
+
+        def custom_embed(text: str) -> list[float]:
+            called.append(text)
+            return [0.1, 0.2, 0.3, 0.4]
+
+        monkeypatch.setattr(api_main, "embed_text", custom_embed)
+        monkeypatch.setattr(indexing_pipeline, "default_collection_name", lambda: "custom_4d")
+
+        doc = Document()
+        doc.add_paragraph("Multipart indexing must match the active embedder dimension.")
+        buf = io.BytesIO()
+        doc.save(buf)
+
+        resp = client.post(
+            "/index",
+            files={
+                "files": (
+                    "check.docx",
+                    buf.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert called, "multipart /index must embed with api.main.embed_text"

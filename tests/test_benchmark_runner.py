@@ -61,7 +61,10 @@ def fake_retriever(embedding: list[float], **kwargs: Any) -> list[dict[str, Any]
 
 
 def write_jsonl(path: Path, rows: list[Any]) -> Path:
-    path.write_text("\n".join(r if isinstance(r, str) else json.dumps(r) for r in rows) + "\n")
+    path.write_text(
+        "\n".join(r if isinstance(r, str) else json.dumps(r) for r in rows) + "\n",
+        encoding="utf-8",
+    )
     return path
 
 
@@ -120,7 +123,7 @@ class TestLoadDataset:
     def test_loads_valid_file_and_skips_blank_lines(self, tmp_path: Path) -> None:
         row = {"query": "q", "relevant_chunk_ids": ["a"], "expected_answer": "x", "tier": "simple"}
         p = tmp_path / "d.jsonl"
-        p.write_text(json.dumps(row) + "\n\n" + json.dumps(row) + "\n")
+        p.write_text(json.dumps(row) + "\n\n" + json.dumps(row) + "\n", encoding="utf-8")
         records = load_dataset(p)
         assert [r.line_number for r in records] == [1, 3]
 
@@ -165,7 +168,7 @@ class TestLoadDataset:
         with pytest.raises(DatasetFormatError):
             load_dataset(tmp_path / "nope.jsonl")
         empty = tmp_path / "empty.jsonl"
-        empty.write_text("\n\n")
+        empty.write_text("\n\n", encoding="utf-8")
         with pytest.raises(DatasetFormatError, match="no records"):
             load_dataset(empty)
 
@@ -304,7 +307,7 @@ class TestCli:
             retriever=fake_retriever,
         )
         assert code == EXIT_OK == 0
-        data = json.loads(out.read_text())
+        data = json.loads(out.read_text(encoding="utf-8"))
         assert data["n_queries"] == 2 and data["seed"] == 42
         assert set(data["metric_definitions"]) == set(METRIC_KEYS)
         stdout = capsys.readouterr().out
@@ -770,7 +773,7 @@ class TestAblationCli:
         )
         assert code == EXIT_OK
 
-        data = json.loads(out.read_text())
+        data = json.loads(out.read_text(encoding="utf-8"))
         assert data["mode"] == "ablation"
         assert set(data["aggregate"]) == set(SETUP_NAMES)
         assert set(data["deltas"]) == set(SETUP_NAMES)
@@ -793,7 +796,7 @@ class TestAblationCli:
             embedder=fake_embedder,
             retriever=fake_retriever,
         )
-        assert json.loads(out.read_text())["n_queries"] == 2
+        assert json.loads(out.read_text(encoding="utf-8"))["n_queries"] == 2
 
     def test_seed_is_forwarded_to_the_run(self, two_query_dataset: Path, tmp_path: Path) -> None:
         out = tmp_path / "results.json"
@@ -810,7 +813,7 @@ class TestAblationCli:
             embedder=fake_embedder,
             retriever=fake_retriever,
         )
-        assert json.loads(out.read_text())["seed"] == 11
+        assert json.loads(out.read_text(encoding="utf-8"))["seed"] == 11
 
     def test_default_mode_still_compares_graft_with_baseline(
         self, two_query_dataset: Path, tmp_path: Path
@@ -822,7 +825,7 @@ class TestAblationCli:
             embedder=fake_embedder,
             retriever=fake_retriever,
         )
-        data = json.loads(out.read_text())
+        data = json.loads(out.read_text(encoding="utf-8"))
         assert "mode" not in data
         assert set(data["aggregate"]) == {"graft", "baseline"}
 

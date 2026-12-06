@@ -1,88 +1,114 @@
-import { useState, useRef, useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Sidebar from "./components/Sidebar";
 import Feed from "./components/Feed";
 import InputBar from "./components/InputBar";
-import AttachmentTray from "./components/AttachmentTray";
-import ResearchInspector from "./components/ResearchInspector";
-import { sendChat, uploadFile, pollFileStatus, validate } from "./api";
-import "./chat.css";
-import "./research.css";
-
-const GREETING = {
-  id: "greeting",
-  role: "assistant",
-  text: "Welcome to the GRAFT Research Studio. Enter a research hypothesis or query across the knowledge base, or attach documents to explore hierarchical RAPTOR tree retrieval and reasoning modules.",
-  routing: {
-    complexity: "simple",
-    confidence: 1.0,
-    retrieval_depth: 0,
-    activated_modules: ["fact_lookup"],
-  },
-  evidence: [],
-  module_results: [],
-  latency_ms: null,
-};
+import InspectorDrawer from "./components/InspectorDrawer";
+import { MAX_MB, fetchHealth, pollFileStatus, sendChat, uploadFile, validate } from "./api";
+import "./styles.css";
 
 const newSession = () => ({
   id: crypto.randomUUID(),
-  title: "New Research Dossier",
-  messages: [GREETING],
-  files: [],
-  fileIds: [],
+  title: "New chat",
+  messages: [],
+  attachments: [],
+  scope: "all",
+  scopeLocked: false,
+  busy: false,
 });
+
+function readInitialTheme() {
+  try {
+    return localStorage.getItem("graft-theme") || "dark";
+  } catch {
+    return "dark";
+  }
+}
 
 export default function App() {
   const [sessions, setSessions] = useState([newSession()]);
-  const [activeId, setActiveId] = useState(sessions[0].id);
-  const [sidebar, setSidebar] = useState(true);
+  const [activeId, setActiveId] = useState(() => sessions[0].id);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [theme, setTheme] = useState(readInitialTheme);
   const [text, setText] = useState("");
-  const [queue, setQueue] = useState([]);
-  const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [drag, setDrag] = useState(false);
+  const [maxUploadMb, setMaxUploadMb] = useState(MAX_MB);
+  const [health, setHealth] = useState(null);
 
-  // Research Studio Workbench State
-  const [scope, setScope] = useState("all"); // "all" | "files"
-  const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [activeTab, setActiveTab] = useState("evidence"); // "evidence" | "modules" | "citations"
-  const [focusedCardId, setFocusedCardId] = useState(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState("sources");
+  const [focusedMessageId, setFocusedMessageId] = useState(null);
   const [focusedEvidenceIndex, setFocusedEvidenceIndex] = useState(null);
 
-  const cancel = useRef(null);
-  const depth = useRef(0);
+  const cancelMapRef = useRef({});
+  const dragDepth = useRef(0);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem("graft-theme", theme);
+    } catch {
+      // ignore storage failure
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    let activeFetch = true;
+    fetchHealth()
+      .then((data) => {
+        if (!activeFetch || !data) return;
+        setHealth(data);
+        if (Number.isFinite(data.max_upload_mb) && data.max_upload_mb > 0) {
+          setMaxUploadMb(data.max_upload_mb);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      activeFetch = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        setInspectorOpen(false);
+        setSidebarOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const active = sessions.find((s) => s.id === activeId) || sessions[0];
-  const patch = useCallback(
-    (fn) =>
-      setSessions((all) =>
-        all.map((s) => (s.id === activeId ? fn(s) : s))
-      ),
-    [activeId]
-  );
 
-  // Find the message currently focused in the inspector
+  const patchSession = useCallback((sessionId, fn) => {
+    setSessions((all) => all.map((s) => (s.id === sessionId ? fn(s) : s)));
+  }, []);
+
   const activeInspectorMessage = useMemo(() => {
-    if (focusedCardId) {
-      const found = active.messages.find((m) => m.id === focusedCardId && m.role === "assistant");
+    if (focusedMessageId) {
+      const found = active.messages.find(
+        (m) => m.id === focusedMessageId && m.role === "assistant"
+      );
       if (found) return found;
     }
-    // Fallback: latest assistant message with evidence or routing
     for (let i = active.messages.length - 1; i >= 0; i--) {
-      if (active.messages[i].role === "assistant" && active.messages[i].id !== "greeting") {
+      if (active.messages[i].role === "assistant") {
         return active.messages[i];
       }
     }
-    return active.messages.find((m) => m.role === "assistant") || GREETING;
-  }, [active.messages, focusedCardId]);
+    return null;
+  }, [active.messages, focusedMessageId]);
 
   const addFiles = async (list) => {
-    const { accepted, errors } = validate(list, queue);
+    const targetSessionId = active.id;
+    const { accepted, errors } = validate(list, active.attachments, maxUploadMb);
     if (errors.length) {
       setNotice(errors.join(" "));
     }
     if (!accepted.length) return;
 
-    const startingQueueItems = accepted.map((item) => ({
+    const queuedItems = accepted.map((item) => ({
       ...item,
       state: "uploading",
       progress: 0,
@@ -90,85 +116,89 @@ export default function App() {
       error: null,
     }));
 
-    setQueue((q) => [...q, ...startingQueueItems]);
+    patchSession(targetSessionId, (s) => ({
+      ...s,
+      attachments: [
+        ...s.attachments.filter((f) => f.state !== "failed"),
+        ...queuedItems,
+      ],
+    }));
 
-    for (const item of startingQueueItems) {
+    for (const item of queuedItems) {
       try {
         const uploaded = await uploadFile(item.file, (pct) => {
-          setQueue((q) =>
-            q.map((f) => (f.id === item.id ? { ...f, progress: pct } : f))
-          );
+          patchSession(targetSessionId, (s) => ({
+            ...s,
+            attachments: s.attachments.map((f) =>
+              f.id === item.id ? { ...f, progress: pct } : f
+            ),
+          }));
         });
 
-        setQueue((q) =>
-          q.map((f) =>
+        patchSession(targetSessionId, (s) => ({
+          ...s,
+          attachments: s.attachments.map((f) =>
             f.id === item.id
               ? { ...f, state: "processing", fid: uploaded.id, progress: 100 }
               : f
-          )
-        );
-
-        patch((s) => ({
-          ...s,
-          files: Array.from(new Set([...s.files, uploaded.name])),
+          ),
         }));
 
         await pollFileStatus(uploaded.id);
 
-        setQueue((q) =>
-          q.map((f) =>
-            f.id === item.id ? { ...f, state: "ready" } : f
-          )
-        );
-
-        patch((s) => ({
+        patchSession(targetSessionId, (s) => ({
           ...s,
-          fileIds: Array.from(new Set([...(s.fileIds || []), uploaded.id])),
+          scope: s.scopeLocked ? s.scope : "files",
+          attachments: s.attachments.map((f) =>
+            f.id === item.id ? { ...f, state: "ready" } : f
+          ),
         }));
-
-        // Automatically switch scope to attached documents if files were added
-        setScope("files");
       } catch (err) {
-        setQueue((q) =>
-          q.map((f) =>
-            f.id === item.id
-              ? { ...f, state: "failed", error: err.message }
-              : f
-          )
-        );
+        patchSession(targetSessionId, (s) => ({
+          ...s,
+          attachments: s.attachments.map((f) =>
+            f.id === item.id ? { ...f, state: "failed", error: err.message } : f
+          ),
+        }));
         setNotice(`Failed to index ${item.file.name}: ${err.message}`);
       }
     }
   };
 
-  const send = () => {
-    const prompt = text.trim();
-    if (!prompt && !queue.length) return;
+  const removeAttachment = (fileLocalId) => {
+    patchSession(active.id, (s) => {
+      const nextAttachments = s.attachments.filter((f) => f.id !== fileLocalId);
+      const stillHasReady = nextAttachments.some((f) => f.state === "ready");
+      return {
+        ...s,
+        attachments: nextAttachments,
+        scope: stillHasReady ? s.scope : "all",
+        scopeLocked: stillHasReady ? s.scopeLocked : false,
+      };
+    });
+  };
 
+  const send = (overridePrompt) => {
+    const prompt = (typeof overridePrompt === "string" ? overridePrompt : text).trim();
+    if (!prompt || active.busy) return;
+
+    const sessionId = active.id;
     const aid = crypto.randomUUID();
-    const readyFids = queue
-      .filter((f) => f.state === "ready" && f.fid)
-      .map((f) => f.fid);
-    const sessionFids = active.fileIds || [];
-    const allFileIds = Array.from(new Set([...sessionFids, ...readyFids]));
+    const readyFiles = active.attachments.filter((f) => f.state === "ready" && f.fid);
+    const queryFileIds = active.scope === "files" ? readyFiles.map((f) => f.fid) : [];
+    const attachedNames = active.scope === "files" ? readyFiles.map((f) => f.file.name) : [];
 
-    // Respect user's explicit retrieval scope
-    const queryFileIds = scope === "files" ? allFileIds : [];
-    const activeFilesList = scope === "files" ? queue.map((f) => f.file.name) : [];
-
-    patch((s) => ({
+    patchSession(sessionId, (s) => ({
       ...s,
-      title:
-        s.title === "New Research Dossier"
-          ? (prompt || activeFilesList[0] || "Dossier").slice(0, 36)
-          : s.title,
+      busy: true,
+      title: s.title === "New chat" ? prompt.slice(0, 38) : s.title,
       messages: [
         ...s.messages,
         {
           id: crypto.randomUUID(),
           role: "user",
           text: prompt,
-          files: activeFilesList,
+          files: attachedNames,
         },
         {
           id: aid,
@@ -182,69 +212,78 @@ export default function App() {
       ],
     }));
 
-    setFocusedCardId(aid);
+    setFocusedMessageId(aid);
     setFocusedEvidenceIndex(null);
+    if (typeof overridePrompt !== "string") setText("");
+    setNotice("");
 
-    const setAssistant = (fn) =>
-      patch((s) => ({
+    const updateAssistant = (fn) =>
+      patchSession(sessionId, (s) => ({
         ...s,
         messages: s.messages.map((m) => (m.id === aid ? fn(m) : m)),
       }));
 
-    setText("");
-    setNotice("");
-    setBusy(true);
-
-    cancel.current = sendChat({
+    cancelMapRef.current[sessionId] = sendChat({
       prompt,
       fileIds: queryFileIds,
       onEvent: (ev, d) => {
         if (ev === "token") {
-          setAssistant((m) => ({
+          updateAssistant((m) => ({
             ...m,
             text: m.text + (d.text || d.t || ""),
           }));
         } else if (ev === "meta") {
-          setAssistant((m) => ({
+          updateAssistant((m) => ({
             ...m,
             routing: d.routing || m.routing,
             evidence: d.evidence || m.evidence,
             module_results: d.module_results || m.module_results || [],
             latency_ms: d.latency_ms ?? m.latency_ms,
           }));
-          setInspectorOpen(true);
         } else if (ev === "status") {
-          setQueue((q) =>
-            q.map((f) =>
+          patchSession(sessionId, (s) => ({
+            ...s,
+            attachments: s.attachments.map((f) =>
               f.fid === d.file ? { ...f, state: d.state || d.status } : f
-            )
-          );
+            ),
+          }));
         } else if (ev === "error") {
-          setAssistant((m) => ({
+          updateAssistant((m) => ({
             ...m,
-            text: d.message || "An error occurred during query execution.",
+            text: d.message || "An error occurred while answering.",
             error: true,
           }));
         }
       },
       onError: (msg) => {
-        setAssistant((m) => ({ ...m, text: msg, error: true }));
+        updateAssistant((m) => ({ ...m, text: msg, error: true }));
         setNotice(msg);
       },
       onDone: () => {
-        setBusy(false);
-        cancel.current = null;
+        patchSession(sessionId, (s) => ({ ...s, busy: false }));
+        delete cancelMapRef.current[sessionId];
       },
     });
   };
 
+  const handleCreateSession = () => {
+    const s = newSession();
+    setSessions((all) => [s, ...all]);
+    setActiveId(s.id);
+    setFocusedMessageId(null);
+    setFocusedEvidenceIndex(null);
+    setInspectorOpen(false);
+    setNotice("");
+  };
+
   const handleSelectCitation = (evidenceIndex) => {
     setFocusedEvidenceIndex(evidenceIndex);
-    setActiveTab("evidence");
+    setActiveTab("sources");
     setInspectorOpen(true);
   };
 
-  const handleOpenInspector = (tab) => {
+  const handleOpenInspector = (tab, evidenceIdx = null) => {
+    setFocusedEvidenceIndex(evidenceIdx);
     if (tab) setActiveTab(tab);
     setInspectorOpen(true);
   };
@@ -252,135 +291,170 @@ export default function App() {
   const dropProps = {
     onDragEnter: (e) => {
       e.preventDefault();
-      depth.current++;
+      dragDepth.current++;
       setDrag(true);
     },
     onDragOver: (e) => e.preventDefault(),
     onDragLeave: () => {
-      if (--depth.current <= 0) {
-        depth.current = 0;
+      if (--dragDepth.current <= 0) {
+        dragDepth.current = 0;
         setDrag(false);
       }
     },
     onDrop: (e) => {
       e.preventDefault();
-      depth.current = 0;
+      dragDepth.current = 0;
       setDrag(false);
       addFiles([...e.dataTransfer.files]);
     },
   };
 
-  const totalSessionFiles = (active.files?.length || 0) + queue.length;
+  const sessionReadyFiles = active.attachments
+    .filter((f) => f.state === "ready")
+    .map((f) => f.file.name);
 
   return (
-    <div className={`studio-app ${inspectorOpen ? "with-inspector" : ""}`}>
-      {/* Navigation Sidebar */}
+    <div className="app-shell">
+      {(sidebarOpen || inspectorOpen) && (
+        <div
+          className="drawer-backdrop"
+          onClick={() => {
+            setSidebarOpen(false);
+            setInspectorOpen(false);
+          }}
+        />
+      )}
+
       <Sidebar
-        open={sidebar}
-        onToggle={() => setSidebar((o) => !o)}
+        open={sidebarOpen}
+        onToggle={() => setSidebarOpen((o) => !o)}
         sessions={sessions}
-        activeId={activeId}
+        activeId={active.id}
         onSelect={(id) => {
           setActiveId(id);
-          setFocusedCardId(null);
+          setFocusedMessageId(null);
           setFocusedEvidenceIndex(null);
+          setNotice("");
         }}
-        files={active.files}
-        onNew={() => {
-          const s = newSession();
-          setSessions((a) => [s, ...a]);
-          setActiveId(s.id);
-          setQueue([]);
-          setFocusedCardId(null);
-          setFocusedEvidenceIndex(null);
-        }}
+        files={sessionReadyFiles}
+        onNew={handleCreateSession}
       />
 
-      {/* Main Studio Workspace Pane */}
-      <main className="studio-workspace" {...dropProps}>
-        <header className="studio-header">
-          <div className="header-branding">
-            <img src="/graft-logo.png" alt="GRAFT Logo" width="34" height="34" />
-            <div>
-              <div className="title-row">
-                <h1>GRAFT Research Studio</h1>
-                <span className="version-pill">v0.1.0 • RAPTOR Adaptive RAG</span>
-              </div>
-              <p>Gated Retrieval Activation Framework with Hierarchical Tree Storage</p>
-            </div>
+      <main className="workspace" {...dropProps}>
+        <header className="topbar">
+          <div className="topbar-left">
+            {!sidebarOpen && (
+              <button
+                type="button"
+                className="ghost-icon-btn mobile-menu-btn"
+                onClick={() => setSidebarOpen(true)}
+                aria-label="Open sidebar"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <line x1="9" y1="3" x2="9" y2="21" />
+                </svg>
+              </button>
+            )}
+            <span className="brand-mark">GRAFT</span>
           </div>
 
-          <div className="header-controls">
+          <div className="topbar-right">
+            {!sidebarOpen && (
+              <button
+                type="button"
+                className="topbar-btn"
+                onClick={handleCreateSession}
+                title="New chat"
+              >
+                New chat
+              </button>
+            )}
+
+            {activeInspectorMessage && (
+              <button
+                type="button"
+                className={`topbar-btn ${inspectorOpen ? "active" : ""}`}
+                onClick={() => setInspectorOpen((o) => !o)}
+              >
+                {inspectorOpen ? "Hide sources" : "Sources"}
+              </button>
+            )}
+
             <button
-              className={`inspector-toggle-btn ${inspectorOpen ? "active" : ""}`}
-              onClick={() => setInspectorOpen((o) => !o)}
-              title={inspectorOpen ? "Hide Research Inspector" : "Show Research Inspector"}
+              type="button"
+              className="ghost-icon-btn"
+              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+              title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
-                <line x1="15" y1="3" x2="15" y2="21"></line>
-              </svg>
-              <span>{inspectorOpen ? "Hide Inspector" : "Show Inspector"}</span>
+              {theme === "dark" ? (
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+                </svg>
+              ) : (
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                </svg>
+              )}
             </button>
           </div>
         </header>
 
-        {/* Research Feed */}
-        <div className="studio-feed-wrapper">
-          <Feed
-            messages={active.messages}
-            busy={busy}
-            selectedCardId={focusedCardId || activeInspectorMessage?.id}
-            onFocusCard={(id) => setFocusedCardId(id)}
-            onSelectCitation={handleSelectCitation}
-            onOpenInspector={handleOpenInspector}
-          />
-        </div>
+        <Feed
+          messages={active.messages}
+          busy={Boolean(active.busy)}
+          health={health}
+          selectedMessageId={focusedMessageId || activeInspectorMessage?.id}
+          onFocusMessage={(id) => {
+            setFocusedMessageId(id);
+            setFocusedEvidenceIndex(null);
+          }}
+          onSelectCitation={handleSelectCitation}
+          onOpenInspector={handleOpenInspector}
+          onSelectStarter={(starter) => send(starter)}
+        />
 
         {drag && (
-          <div className="dropzone">Drop PDF, DOCX or TXT files to index into ChromaDB</div>
+          <div className="drop-overlay">Drop PDF, DOCX, or TXT files to index</div>
         )}
 
-        {/* Workspace Footer Input Area */}
-        <footer className="studio-footer">
+        <footer className="composer-footer">
           {notice && (
-            <div className="notice-banner" role="alert">
+            <div className="notice-line" role="alert">
               <span>{notice}</span>
-              <button className="notice-dismiss" onClick={() => setNotice("")}>✕</button>
+              <button type="button" onClick={() => setNotice("")} aria-label="Dismiss notice">
+                ×
+              </button>
             </div>
           )}
-
-          <AttachmentTray
-            files={queue}
-            onRemove={(id) => {
-              const fileToRemove = queue.find((f) => f.id === id);
-              setQueue((q) => q.filter((f) => f.id !== id));
-              if (fileToRemove?.fid) {
-                patch((s) => ({
-                  ...s,
-                  fileIds: (s.fileIds || []).filter((fid) => fid !== fileToRemove.fid),
-                }));
-              }
-            }}
-          />
 
           <InputBar
             value={text}
             onChange={setText}
-            onSend={send}
-            onStop={() => cancel.current?.()}
+            onSend={() => send()}
+            onStop={() => cancelMapRef.current[active.id]?.()}
             onPick={addFiles}
-            busy={busy}
-            canSend={!!text.trim()}
-            scope={scope}
-            onScopeChange={setScope}
-            hasFiles={totalSessionFiles > 0}
+            onRemoveFile={removeAttachment}
+            files={active.attachments}
+            busy={Boolean(active.busy)}
+            canSend={Boolean(text.trim())}
+            scope={active.scope}
+            onScopeChange={(nextScope) =>
+              patchSession(active.id, (s) => ({
+                ...s,
+                scope: nextScope,
+                scopeLocked: true,
+              }))
+            }
+            hasFiles={active.attachments.length > 0}
+            maxMb={maxUploadMb}
           />
         </footer>
       </main>
 
-      {/* Right Persistent Inspector Pane */}
-      <ResearchInspector
+      <InspectorDrawer
         activeMessage={activeInspectorMessage}
         isOpen={inspectorOpen}
         onClose={() => setInspectorOpen(false)}
