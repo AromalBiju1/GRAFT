@@ -142,3 +142,32 @@ def test_stale_uploads_marked_failed_on_startup(
         assert resp.status_code == 200
         assert resp.json()["status"] == "failed"
         assert "restart" in (resp.json()["error"] or "").lower()
+
+
+def test_rejects_txt_with_nul_byte_after_8_bytes(client: TestClient) -> None:
+    payload = b"1234567890abcdef\x00binary"
+    r = client.post("/api/files", files={"file": ("sneaky.txt", payload, "text/plain")})
+    assert r.status_code == 415
+
+
+def test_strips_windows_directory_prefix_from_filename(client: TestClient) -> None:
+    r = client.post(
+        "/api/files",
+        files={"file": (r"C:\Users\alice\Desktop\notes.txt", b"hello", "text/plain")},
+    )
+    assert r.status_code == 201
+    assert r.json()["name"] == "notes.txt"
+
+
+def test_cleans_up_uploaded_file_when_db_insert_fails(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import api.uploads as u
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(u, "_create_upload_record", boom)
+    with pytest.raises(OSError, match="disk full"):
+        client.post("/api/files", files={"file": ("fail.txt", b"hello", "text/plain")})
+    assert list(settings.upload_dir.glob("*")) == []

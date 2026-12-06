@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,8 @@ from config import settings
 _INITIAL_SETTINGS_DB_PATH = Path(settings.db_path)
 DB_PATH: Path = _INITIAL_SETTINGS_DB_PATH
 VALID_ACCURACY_FLAGS = {"correct", "incorrect", "unscored"}
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_PATHS: set[str] = set()
 
 
 def _resolve_db_path() -> Path:
@@ -51,7 +54,6 @@ def get_connection():
     conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
         yield conn
         conn.commit()
     finally:
@@ -60,40 +62,47 @@ def get_connection():
 
 def init_db() -> None:
     """Create the query_logs and uploads tables if they don't already exist."""
-    with get_connection() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS query_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                query_text TEXT NOT NULL,
-                system TEXT NOT NULL,
-                timestamp TEXT NOT NULL,
-                latency_ms REAL,
-                modules_fired TEXT,
-                retrieval_depth TEXT,
-                accuracy_flag TEXT
+    db_path = _resolve_db_path()
+    resolved = str(db_path.resolve())
+    with _INIT_LOCK:
+        if resolved in _INITIALIZED_PATHS and db_path.exists():
+            return
+        with get_connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS query_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    query_text TEXT NOT NULL,
+                    system TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    latency_ms REAL,
+                    modules_fired TEXT,
+                    retrieval_depth TEXT,
+                    accuracy_flag TEXT
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_query_logs_system_timestamp
-            ON query_logs (system, timestamp DESC)
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS uploads (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                size INTEGER NOT NULL,
-                path TEXT NOT NULL,
-                status TEXT NOT NULL,
-                error TEXT,
-                created_at TEXT NOT NULL
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_query_logs_system_timestamp
+                ON query_logs (system, timestamp DESC)
+                """
             )
-            """
-        )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS uploads (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    error TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+        _INITIALIZED_PATHS.add(resolved)
 
 
 def log_query(

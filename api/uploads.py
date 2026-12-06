@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from pathlib import Path
@@ -84,6 +85,28 @@ def _lookup_uploads(upload_ids: list[str]) -> dict[str, dict[str, Any]]:
     return get_uploads_by_ids(upload_ids)
 
 
+def _create_upload_record(
+    upload_id: str,
+    name: str,
+    size: int,
+    path: Path,
+) -> dict[str, Any]:
+    init_db()
+    return create_upload(
+        upload_id=upload_id,
+        name=name,
+        size=size,
+        path=path,
+        status="uploaded",
+    )
+
+
+def _client_filename(raw_name: str | None, fallback: str) -> str:
+    """Strip POSIX and Windows directory prefixes from an uploaded filename."""
+    cleaned = re.split(r"[/\\]", (raw_name or "").strip())[-1]
+    return cleaned or fallback
+
+
 def _sniff_ok(head: bytes, ext: str) -> bool:
     if ext == ".pdf":
         return head.startswith(b"%PDF")
@@ -103,40 +126,41 @@ async def upload(bg: BackgroundTasks, file: Annotated[UploadFile, File(...)]):
     dest = ensure_upload_dir() / f"{fid}{ext}"  # never use the client filename on disk
 
     limit = MAX_UPLOAD_MB * 1024 * 1024
-    size, head = 0, b""
-    with dest.open("wb") as out:
-        while chunk := await file.read(1024 * 1024):
-            if not head:
-                head = chunk[:8]
-            size += len(chunk)
-            if size > limit:
-                out.close()
-                dest.unlink(missing_ok=True)
-                raise HTTPException(413, f"File is larger than {MAX_UPLOAD_MB} MB")
-            out.write(chunk)
+    sniff_limit = 65536
+    size, head = 0, bytearray()
+    try:
+        with dest.open("wb") as out:
+            while chunk := await file.read(1024 * 1024):
+                if len(head) < sniff_limit:
+                    head.extend(chunk[: sniff_limit - len(head)])
+                size += len(chunk)
+                if size > limit:
+                    out.close()
+                    dest.unlink(missing_ok=True)
+                    raise HTTPException(413, f"File is larger than {MAX_UPLOAD_MB} MB")
+                out.write(chunk)
 
-    if size == 0 or not _sniff_ok(head, ext):
+        if size == 0 or not _sniff_ok(bytes(head), ext):
+            dest.unlink(missing_ok=True)
+            raise HTTPException(415, "File is empty or its content doesn't match its type")
+
+        safe_name = _client_filename(file.filename, f"{fid}{ext}")
+        record = await asyncio.to_thread(_create_upload_record, fid, safe_name, size, dest)
+    except HTTPException:
+        raise
+    except Exception:
         dest.unlink(missing_ok=True)
-        raise HTTPException(415, "File is empty or its content doesn't match its type")
+        raise
 
-    safe_name = Path(file.filename or f"{fid}{ext}").name
-    init_db()
-    record = create_upload(
-        upload_id=fid,
-        name=safe_name,
-        size=size,
-        path=dest,
-        status="uploaded",
-    )
     bg.add_task(_process, fid)
     return _public_record(record)
 
 
 async def _process(fid: str) -> None:
-    rec = _get_record(fid)
+    rec = await asyncio.to_thread(_get_record, fid)
     if rec is None:
         return
-    _set_status(fid, "parsing", error=None)
+    await asyncio.to_thread(_set_status, fid, "parsing", None)
     try:
         from indexing.ingest import parse_document
         from indexing.pipeline import index_document
@@ -144,17 +168,17 @@ async def _process(fid: str) -> None:
         file_path = Path(rec["path"])
         ext = file_path.suffix.lower()
         if ext == ".txt":
-            text = file_path.read_text(encoding="utf-8", errors="replace")
+            text = await asyncio.to_thread(file_path.read_text, encoding="utf-8", errors="replace")
         else:
             # Parse raw text and let index_document chunk it once. Chunking here
             # and again inside index_document duplicated overlap passages and
             # pushed those duplicates to the top of retrieval results.
             text = await asyncio.to_thread(parse_document, file_path)
         await asyncio.to_thread(index_document, text, document_id=fid, source=rec["name"])
-        _set_status(fid, "ready", error=None)
+        await asyncio.to_thread(_set_status, fid, "ready", None)
     except Exception as exc:
         logger.warning("Background indexing failed for upload %s: %s", fid, exc)
-        _set_status(fid, "failed", error=str(exc))
+        await asyncio.to_thread(_set_status, fid, "failed", str(exc))
 
 
 @router.get("/files/{fid}")
@@ -195,7 +219,7 @@ async def chat(req: ChatReq):
         try:
             for fid in req.file_ids:
                 deadline = time.monotonic() + CHAT_FILE_WAIT_TIMEOUT_SECONDS
-                rec = _get_record(fid)
+                rec = await asyncio.to_thread(_get_record, fid)
                 while rec and rec.get("status") in ("uploaded", "parsing"):
                     if time.monotonic() >= deadline:
                         yield _sse("error", {"message": "Timed out waiting for document indexing"})
@@ -203,7 +227,7 @@ async def chat(req: ChatReq):
                     status = rec["status"]
                     yield _sse("status", {"file": fid, "status": status, "state": status})
                     await asyncio.sleep(0.25)
-                    rec = _get_record(fid)
+                    rec = await asyncio.to_thread(_get_record, fid)
                 if not rec or rec.get("status") != "ready":
                     reason = (rec or {}).get("error") or "unknown file"
                     yield _sse("error", {"message": f"Could not process document: {reason}"})
