@@ -28,8 +28,18 @@ router = APIRouter(prefix="/api")
 # Legacy in-memory fallback used only when tests inject entries directly.
 FILES: dict[str, dict[str, Any]] = {}
 logger = logging.getLogger(__name__)
-MAX_UPLOAD_MB = 10
+_DEFAULT_MAX_UPLOAD_MB = settings.max_upload_mb
+MAX_UPLOAD_MB = _DEFAULT_MAX_UPLOAD_MB
 CHAT_FILE_WAIT_TIMEOUT_SECONDS = 60.0
+
+
+def effective_max_upload_mb() -> int:
+    """Return the active upload cap in MB, honouring both settings and monkeypatches."""
+    if MAX_UPLOAD_MB != _DEFAULT_MAX_UPLOAD_MB:
+        return int(MAX_UPLOAD_MB)
+    return int(settings.max_upload_mb)
+
+
 ALLOWED_EXT = {".pdf", ".docx", ".txt"}
 ALLOWED_MIME = {
     "application/pdf",
@@ -125,7 +135,8 @@ async def upload(bg: BackgroundTasks, file: Annotated[UploadFile, File(...)]):
     fid = uuid.uuid4().hex
     dest = ensure_upload_dir() / f"{fid}{ext}"  # never use the client filename on disk
 
-    limit = MAX_UPLOAD_MB * 1024 * 1024
+    limit_mb = effective_max_upload_mb()
+    limit = limit_mb * 1024 * 1024
     sniff_limit = 65536
     size, head = 0, bytearray()
     try:
@@ -137,7 +148,7 @@ async def upload(bg: BackgroundTasks, file: Annotated[UploadFile, File(...)]):
                 if size > limit:
                     out.close()
                     dest.unlink(missing_ok=True)
-                    raise HTTPException(413, f"File is larger than {MAX_UPLOAD_MB} MB")
+                    raise HTTPException(413, f"File is larger than {limit_mb} MB")
                 out.write(chunk)
 
         if size == 0 or not _sniff_ok(bytes(head), ext):

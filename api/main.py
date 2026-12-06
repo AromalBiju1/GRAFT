@@ -24,7 +24,7 @@ from api.query_runner import MODULE_REGISTRY, execute_query, to_evidence_dicts
 from api.routes.analytics import router as analytics_router
 from api.routes.indexing import _build_levels_dict, _sanitize_document_id, _unique_document_id
 from api.schemas import EvidenceItem, HealthResponse, QueryRequest, QueryResponse
-from api.uploads import MAX_UPLOAD_MB, _sniff_ok, ensure_upload_dir
+from api.uploads import _sniff_ok, effective_max_upload_mb, ensure_upload_dir
 from api.uploads import router as uploads_router
 from config import settings
 from db.logger import init_db, mark_stale_uploads_failed
@@ -197,6 +197,7 @@ def health() -> HealthResponse:
         llm_available=llm_in_use,
         llm_used=llm_in_use,
         llm_provider=(getattr(settings, "llm_provider", None) or None) if llm_in_use else None,
+        max_upload_mb=effective_max_upload_mb(),
     )
 
 
@@ -298,20 +299,30 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
 
                 ext = Path(uf.filename).suffix.lower()
                 tmp_file = tmp_path / f"{doc_id}{ext}"
-                content = await uf.read()
-                if not content:
+                limit_mb = effective_max_upload_mb()
+                limit_bytes = limit_mb * 1024 * 1024
+                size = 0
+                head = bytearray()
+                with tmp_file.open("wb") as out:
+                    while chunk := await uf.read(1024 * 1024):
+                        if len(head) < 65536:
+                            head.extend(chunk[: 65536 - len(head)])
+                        size += len(chunk)
+                        if size > limit_bytes:
+                            out.close()
+                            tmp_file.unlink(missing_ok=True)
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"File {uf.filename} is larger than {limit_mb} MB",
+                            )
+                        out.write(chunk)
+                if size == 0:
                     raise HTTPException(status_code=422, detail=f"File {uf.filename} is empty")
-                if len(content) > MAX_UPLOAD_MB * 1024 * 1024:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"File {uf.filename} is larger than {MAX_UPLOAD_MB} MB",
-                    )
-                if not _sniff_ok(content[:65536], ext):
+                if not _sniff_ok(bytes(head), ext):
                     raise HTTPException(
                         status_code=415,
                         detail=f"File {uf.filename} content does not match its extension",
                     )
-                tmp_file.write_bytes(content)
 
                 try:
                     text = parse_document(tmp_file)

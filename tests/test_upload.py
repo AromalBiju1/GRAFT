@@ -95,6 +95,17 @@ def test_rejects_too_large(client: TestClient, monkeypatch: pytest.MonkeyPatch) 
     assert r.status_code == 413
 
 
+def test_default_upload_limit_allows_above_10mb_and_is_configurable(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    health = client.get("/health").json()
+    assert health["max_upload_mb"] >= 100
+
+    monkeypatch.setattr(settings, "max_upload_mb", 0)
+    r = client.post("/api/files", files={"file": ("a.txt", b"hello", "text/plain")})
+    assert r.status_code == 413
+
+
 def test_accepts_txt_and_does_not_leak_server_path(client: TestClient) -> None:
     r = client.post("/api/files", files={"file": ("a.txt", b"hello world", "text/plain")})
     assert r.status_code == 201

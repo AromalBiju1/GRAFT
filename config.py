@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     # SQLite logger & uploads
     db_path: Path = Field(default=Path("db/graft_logs.db"))
     upload_dir: Path = Field(default=Path("data/uploads"))
+    max_upload_mb: int = Field(
+        default=100, ge=0, description="Max uploaded file size in MB (0 rejects all)"
+    )
 
     # API
     api_host: str = "127.0.0.1"
