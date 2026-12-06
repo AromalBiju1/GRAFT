@@ -1,13 +1,20 @@
 import { useEffect, useRef } from "react";
-import ResearchCard from "./ResearchCard";
+import MessageItem from "./MessageItem";
+
+const STARTERS = [
+  "Compare ConvS2S and Transformer sequence-to-sequence models",
+  "Are there conflicts between TLS 1.2 and TLS 1.3 cipher suites?",
+  "What BLEU score did the Transformer big model achieve?",
+];
 
 export default function Feed({
   messages,
   busy,
-  selectedCardId,
-  onFocusCard,
+  selectedMessageId,
+  onFocusMessage,
   onSelectCitation,
   onOpenInspector,
+  onSelectStarter,
 }) {
   const end = useRef(null);
   const box = useRef(null);
@@ -19,57 +26,62 @@ export default function Feed({
     }
   }, [messages, busy]);
 
-  // Find the query corresponding to each assistant turn
   const getQueryForMessage = (idx) => {
     for (let i = idx - 1; i >= 0; i--) {
-      if (messages[i]?.role === "user") {
-        return messages[i].text;
-      }
+      if (messages[i]?.role === "user") return messages[i].text;
     }
-    return "Research Query";
+    return "";
   };
+
+  if (!messages.length) {
+    return (
+      <div className="feed-empty">
+        <div className="empty-hero">
+          <div className="empty-mark" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6">
+              <circle cx="12" cy="5" r="2.2" />
+              <circle cx="6" cy="18" r="2.2" />
+              <circle cx="18" cy="18" r="2.2" />
+              <line x1="11" y1="7" x2="7" y2="16" />
+              <line x1="13" y1="7" x2="17" y2="16" />
+            </svg>
+          </div>
+          <h2>What would you like to explore?</h2>
+          <p>Adaptive hierarchical retrieval across indexed documents or your own uploads.</p>
+          <div className="starter-list">
+            {STARTERS.map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                className="starter-chip"
+                onClick={() => onSelectStarter?.(prompt)}
+              >
+                {prompt}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="feed" ref={box} role="log" aria-live="polite">
-      {messages.map((m, idx) => {
-        if (m.role === "user") {
-          return (
-            <div key={m.id} className="user-query-row">
-              <div className="user-query-bubble">
-                {m.files?.length > 0 && (
-                  <div className="user-query-attachments">
-                    {m.files.map((name) => (
-                      <span key={name} className="attached-file-chip">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                          <polyline points="14 2 14 8 20 8"></polyline>
-                        </svg>
-                        {name}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                <div className="user-query-text">{m.text}</div>
-              </div>
-            </div>
-          );
-        }
-
-        // Assistant turn -> Full structured Research Card
-        return (
-          <ResearchCard
+      <div className="feed-column">
+        {messages.map((m, idx) => (
+          <MessageItem
             key={m.id}
             message={m}
             queryText={getQueryForMessage(idx)}
             busy={busy && idx === messages.length - 1}
-            isSelected={selectedCardId === m.id}
-            onFocusCard={onFocusCard}
+            isSelected={selectedMessageId === m.id}
+            onFocusMessage={onFocusMessage}
             onSelectCitation={onSelectCitation}
             onOpenInspector={onOpenInspector}
           />
-        );
-      })}
-      <div ref={end} />
+        ))}
+        <div ref={end} />
+      </div>
     </div>
   );
 }

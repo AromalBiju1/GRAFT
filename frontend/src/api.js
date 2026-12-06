@@ -1,13 +1,19 @@
-const BASE_URL = import.meta.env.VITE_API_URL ?? "";
+const BASE_URL = import.meta.env?.VITE_API_URL ?? "";
 
 export const ACCEPT = ".pdf,.docx,.txt";
 export const MAX_MB = 10;
 const OK = [
   "application/pdf",
+  "application/x-pdf",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "text/plain",
 ];
 const ALLOWED_EXTS = [".pdf", ".docx", ".txt"];
+
+export function getExtension(name = "") {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot).toLowerCase() : "";
+}
 
 export function uploadFile(file, onProgress) {
   return new Promise((resolve, reject) => {
@@ -66,7 +72,7 @@ export function sendChat({ prompt, fileIds = [], onEvent, onError, onDone }) {
     buf += xhr.responseText.slice(seen);
     seen = xhr.responseText.length;
     const parts = buf.split("\n\n");
-    buf = parts.pop();
+    buf = parts.pop() ?? "";
     for (const p of parts) {
       const ev = /^event: (.+)$/m.exec(p)?.[1];
       const dataStr = /^data: (.+)$/m.exec(p)?.[1];
@@ -99,19 +105,18 @@ export function sendChat({ prompt, fileIds = [], onEvent, onError, onDone }) {
     onError("Can't reach the server. Check your connection and try again.");
     onDone();
   };
-  xhr.onabort = onDone;
+  xhr.onabort = () => onDone({ aborted: true });
   xhr.send(JSON.stringify({ prompt, file_ids: fileIds }));
 
   return () => xhr.abort();
 }
 
-// Returns { accepted, errors } so the UI can show why a file was refused.
-export function validate(list, existing) {
+export function validate(list, existing = []) {
   const accepted = [];
   const errors = [];
   for (const file of list) {
-    const ext = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
-    const isAllowedType = OK.includes(file.type) || ALLOWED_EXTS.includes(ext);
+    const ext = getExtension(file.name);
+    const isAllowedType = ALLOWED_EXTS.includes(ext) && (!file.type || OK.includes(file.type) || file.type === "application/octet-stream");
 
     if (!isAllowedType) {
       errors.push(`${file.name}: use PDF, DOCX or TXT.`);
