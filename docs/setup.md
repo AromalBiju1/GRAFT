@@ -240,11 +240,11 @@ nodes = index_document("Your text...", document_id="doc_001", source="example.pd
 ```bash
 cd frontend
 npm install
-npm run dev    # Vite at http://localhost:5173, proxies /query -> 127.0.0.1:8001
+npm run dev    # Vite at http://localhost:5173, proxies /api, /query, /health, /index -> 127.0.0.1:8001
 ```
 
-Ensure the API (`api.main:app`) is running on 8001. The UI calls `POST /query`
-through the Vite development proxy to `http://127.0.0.1:8001`.
+Ensure the API (`api.main:app`) is running on 8001. The UI calls `/api/files`
+and `/api/chat` through the Vite development proxy to `http://127.0.0.1:8001`.
 
 ## 6. Sample docs
 
@@ -272,7 +272,7 @@ python3 -m benchmark.runner --dataset data/sample_docs/benchmark.jsonl --output 
 ```bash
 ruff check .
 ruff format --check .
-mypy graft
+mypy config.py embeddings.py version.py router retrieval modules generation baseline api indexing db tree_store
 ```
 
 On Windows, if `ruff` is not on `PATH` (or inside an unactivated `.venv`), run:

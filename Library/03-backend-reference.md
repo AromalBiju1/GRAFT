@@ -223,8 +223,10 @@ into a metadata filter: one ID becomes `{"document_id": id}`, several become
 `{"document_id": {"$in": [...]}}`. Files must already be uploaded through
 `POST /api/files`; the chat endpoint accepts JSON, not file parts.
 
-**State:** `FILES` is an in-process dict. Records and statuses are lost on
-restart. `UPLOAD_DIR` is hard-coded to `data/uploads`.
+**State:** Upload metadata is persisted in SQLite (`uploads` table via
+`db/logger.py`), and files are stored under `settings.upload_dir` (default
+`data/uploads`). Any interrupted `uploaded`/`parsing` records are marked
+`failed` during API startup.
 
 ### `api/routes/__init__.py`
 
@@ -236,11 +238,15 @@ the analytics router; `api/main.py` imports that directly.
 **Role:** Read-only query analytics over `db/logger.py`.
 
 **Endpoints:**
-- `GET /analytics/queries?limit=50` (1..1000): recent rows, newest first.
-- `GET /analytics/summary`: total queries, average latency, per-module usage
+- `GET /analytics/queries?limit=50&system=graft` (1..1000): recent rows, newest first.
+- `GET /analytics/summary?system=graft`: total queries, average latency, per-module usage
   counts.
-- `GET /analytics/slow?threshold_ms=1000&limit=100`: rows slower than the
+- `GET /analytics/slow?threshold_ms=1000&limit=100&system=graft`: rows slower than the
   threshold.
+- `PATCH /analytics/queries/{log_id}/accuracy`: record `accuracy_flag`
+  (`correct` | `incorrect` | `unscored`).
+
+Pass `system=all` to read across systems without filtering.
 
 **Helpers:** `_parse_modules_fired()` normalizes the JSON/string column;
 `_row_to_entry()` projects a SQLite row to the public shape.
@@ -292,22 +298,8 @@ via `api.routes.indexing`).
 
 **Notes:** No CORS, no `/query`, no analytics, no upload/chat. It exists for the
 old upload flow and as a smaller integration target. `README.MD` correctly
-recommends `api.main:app` for anything that queries.
-
-### `backend/api/uploads.py`
-
-**Role:** A standalone prototype of the multipart chat endpoint
-`POST /chat`, with SSE. It accepts `prompt` + `files` form fields, validates
-type/size, saves files, and streams `status`/`token`/`error`/`done` events.
-
-**Status:** Not mounted anywhere. Its `ingest_file()` and `answer_stream()`
-raise `NotImplementedError` with TODO comments. It was the original multipart
-prototype (`/chat`, `prompt` + `files`). The application has since moved to the
-two-phase flow in `api/uploads.py`: upload through `/api/files`, then send JSON
-`{prompt, file_ids}` to `/api/chat`. The current React client uses that flow.
-
-**Why keep it:** It is a historical contract and a starting point if you ever
-want a one-request multipart chat endpoint.
+recommends `api.main:app` for anything that queries. (The old unmounted
+`backend/api/uploads.py` prototype was removed in favour of `api/uploads.py`.)
 
 ---
 

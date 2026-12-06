@@ -231,6 +231,7 @@ data/uploads/
 # Frontend dependencies and build output
 node_modules/
 frontend/dist/
+frontend/vite.local.config.js
 db/graft_logs.db
 db/graft_logs.db-*
 
