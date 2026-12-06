@@ -245,7 +245,10 @@ def graft_ready_on(host: str, port: int) -> bool:
 
 
 def frontend_ready(port: int) -> bool:
-    for host in ("127.0.0.1", "[::1]", "localhost"):
+    for host in ("127.0.0.1", "localhost", "[::1]"):
+        probe_host = "localhost" if host == "localhost" else host.strip("[]")
+        if not port_open(probe_host, port, timeout=0.25):
+            continue
         try:
             with urllib.request.urlopen(f"http://{host}:{port}/", timeout=1.5) as response:
                 page = response.read(8192).decode("utf-8", "ignore")
@@ -258,6 +261,9 @@ def frontend_ready(port: int) -> bool:
 
 def frontend_proxied(port: int) -> bool:
     for host in ("127.0.0.1", "localhost", "[::1]"):
+        probe_host = "localhost" if host == "localhost" else host.strip("[]")
+        if not port_open(probe_host, port, timeout=0.25):
+            continue
         data = http_json(f"http://{host}:{port}/health", timeout=2.0)
         if is_graft_health(data):
             return True
@@ -377,6 +383,10 @@ def resolve_binary(value: str) -> str:
         path = ROOT / path
     if path.is_file():
         return str(path)
+    if IS_WINDOWS and not path.suffix:
+        exe_path = path.with_suffix(".exe")
+        if exe_path.is_file():
+            return str(exe_path)
     found = shutil.which(value)
     if found:
         return found

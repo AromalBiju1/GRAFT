@@ -275,6 +275,21 @@ ruff format --check .
 mypy graft
 ```
 
+On Windows, if `ruff` is not on `PATH` (or inside an unactivated `.venv`), run:
+
+```powershell
+python -m ruff check .
+python -m ruff format --check .
+```
+
+If an older Windows clone has CRLF line-ending noise in `git status`, refresh the
+working tree against `.gitattributes`:
+
+```powershell
+git add --renormalize .
+git checkout -- .
+```
+
 ## Troubleshooting
 
 - **Chroma lock / .graft/chroma open**: stop other processes holding the DB, or use a temp path in tests.

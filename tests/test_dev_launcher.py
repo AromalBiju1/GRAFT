@@ -157,3 +157,14 @@ def test_env_int_rejects_a_non_integer(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(SystemExit):
         dev.env_int("API_PORT", 8001)
+
+
+def test_resolve_binary_finds_exe_suffix_on_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"")
+    monkeypatch.setattr(dev, "IS_WINDOWS", True)
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+
+    assert dev.resolve_binary("llama-server") == str(exe)
