@@ -141,3 +141,16 @@ def test_chat_document_query(client: TestClient) -> None:
     evidence = meta_event.get("evidence", [])
     assert len(evidence) > 0
     assert any("sample_test_doc.txt" in str(ev.get("source", "")) for ev in evidence)
+
+    # 4. Querying "All corpus" (file_ids=[]) should still resolve uploaded filename, not raw UUID
+    all_corpus_resp = client.post(
+        "/api/chat",
+        json={"prompt": "What does GRAFT construct?", "file_ids": []},
+    )
+    assert all_corpus_resp.status_code == 200
+    all_events = parse_sse_events(all_corpus_resp.text)
+    all_meta = next(e[1] for e in all_events if e[0] == "meta")
+    all_evidence = all_meta.get("evidence", [])
+    matching = [ev for ev in all_evidence if ev.get("document_id") == fid]
+    if matching:
+        assert all(ev.get("source") == "sample_test_doc.txt" for ev in matching)

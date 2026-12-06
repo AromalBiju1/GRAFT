@@ -79,6 +79,11 @@ def _set_status(fid: str, status: str, error: str | None = None) -> None:
     update_upload_status(fid, status, error=error)
 
 
+def _lookup_uploads(upload_ids: list[str]) -> dict[str, dict[str, Any]]:
+    init_db()
+    return get_uploads_by_ids(upload_ids)
+
+
 def _sniff_ok(head: bytes, ext: str) -> bool:
     if ext == ".pdf":
         return head.startswith(b"%PDF")
@@ -206,8 +211,13 @@ async def chat(req: ChatReq):
 
             result = await asyncio.to_thread(run_query, req.prompt, req.file_ids)
             evidence = result.get("evidence") or []
-            init_db()
-            records_by_id = get_uploads_by_ids(req.file_ids)
+            evidence_doc_ids = [
+                str(ev.get("document_id") or ev.get("source"))
+                for ev in evidence
+                if ev.get("document_id") or ev.get("source")
+            ]
+            lookup_ids = list(dict.fromkeys([*req.file_ids, *evidence_doc_ids]))
+            records_by_id = await asyncio.to_thread(_lookup_uploads, lookup_ids)
             for ev in evidence:
                 doc_id = ev.get("document_id") or ev.get("source")
                 if doc_id:
