@@ -32,6 +32,7 @@ SAMPLE_TEXT = (
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setattr(settings, "embedding_provider", "stub")
     monkeypatch.setattr(settings, "chroma_path", tmp_path / "chroma")
+    monkeypatch.setattr(settings, "db_path", tmp_path / "logs.db")
     monkeypatch.setattr(settings, "warmup_on_startup", False)
     # Session model cache is preserved (see tests/conftest.py, issue #69).
     yield TestClient(api_main.app)
@@ -169,3 +170,17 @@ class TestIndexEndpoint:
     )
     def test_invalid_index_payloads_are_rejected(self, client: TestClient, payload: dict) -> None:
         assert client.post("/index", json=payload).status_code == 422
+
+    def test_json_index_sanitizes_path_like_document_id(self, client: TestClient) -> None:
+        response = client.post(
+            "/index", json={"text": SAMPLE_TEXT, "document_id": "/../evil", "source": "s.md"}
+        )
+        assert response.status_code == 200
+        assert response.json()["document_id"] == "evil"
+
+    def test_multipart_index_rejects_spoofed_pdf(self, client: TestClient) -> None:
+        response = client.post(
+            "/index",
+            files={"files": ("fake.pdf", b"not a real pdf", "application/pdf")},
+        )
+        assert response.status_code == 415

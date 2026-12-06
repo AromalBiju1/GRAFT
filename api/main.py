@@ -20,10 +20,11 @@ from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 import generation
-from api.query_runner import MODULE_REGISTRY, execute_query
+from api.query_runner import MODULE_REGISTRY, execute_query, to_evidence_dicts
 from api.routes.analytics import router as analytics_router
+from api.routes.indexing import _build_levels_dict, _sanitize_document_id, _unique_document_id
 from api.schemas import EvidenceItem, HealthResponse, QueryRequest, QueryResponse
-from api.uploads import ensure_upload_dir
+from api.uploads import _sniff_ok, ensure_upload_dir
 from api.uploads import router as uploads_router
 from config import settings
 from db.logger import init_db, mark_stale_uploads_failed
@@ -34,10 +35,6 @@ from logging_config import configure_logging
 from vector_store import ChromaVectorStore
 from version import __version__
 
-# Handle both patch styles (generation.create_llm_client and api.main.create_llm_client).
-create_llm_client = generation.create_llm_client
-_original_create_llm_client = generation.create_llm_client
-
 logger = logging.getLogger(__name__)
 
 
@@ -45,14 +42,8 @@ def _build_llm_client() -> Any | None:
     """Build an optional LLM client, falling back to None on any failure."""
     if not getattr(settings, "llm_enabled", False):
         return None
-    original = _original_create_llm_client
-    module_factory = globals().get("create_llm_client", original)
-    if module_factory is not original and callable(module_factory):
-        factory = module_factory
-    else:
-        factory = getattr(generation, "create_llm_client", original)
     try:
-        return factory()
+        return generation.create_llm_client()
     except Exception as exc:  # missing provider/key/sdk -> deterministic fallback
         logger.warning(
             "LLM client unavailable (%s: %s); using deterministic fallback.",
@@ -174,17 +165,16 @@ def _embed_query_stub(query: str) -> list[float]:
 
 def _to_evidence_items(evidence: list[dict[str, Any]]) -> list[EvidenceItem]:
     items: list[EvidenceItem] = []
-    for ev in evidence:
-        meta = ev.get("metadata") or {}
+    for ev in to_evidence_dicts(evidence):
         items.append(
             EvidenceItem(
-                source=meta.get("source") or ev.get("source"),
-                page=meta.get("page") or ev.get("page"),
-                chunk_id=ev.get("chunk_id") or meta.get("chunk_id"),
-                node_id=meta.get("node_id") or ev.get("node_id"),
-                level=meta.get("level") if isinstance(meta.get("level"), int) else ev.get("level"),
+                source=ev.get("source"),
+                page=ev.get("page"),
+                chunk_id=ev.get("chunk_id"),
+                node_id=ev.get("node_id"),
+                level=ev.get("level"),
                 score=ev.get("score"),
-                text=(ev.get("text") or "")[:600] if ev.get("text") else None,
+                text=ev.get("text"),
             )
         )
     return items
@@ -293,30 +283,8 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
 
         # Lazy import to avoid circular deps at startup
         import tempfile
-        from collections import Counter
 
         from indexing.ingest import parse_document
-
-        def _sanitize(filename: str) -> str:
-            stem = Path(filename).stem or "doc_001"
-            s = re.sub(r"[^a-zA-Z0-9_-]", "_", stem).strip("_")
-            return s[:MAX_DOCUMENT_ID_LENGTH] or "doc_001"
-
-        def _levels(nodes: list[Any]) -> dict[str, int]:
-            if not nodes:
-                return {}
-            max_lvl = max(n.level for n in nodes)
-            cnt = Counter(n.level for n in nodes)
-            out: dict[str, int] = {}
-            for lvl in sorted(cnt):
-                if lvl == 0:
-                    label = f"{lvl}_leaf"
-                elif lvl == max_lvl and max_lvl > 0:
-                    label = f"{lvl}_root"
-                else:
-                    label = f"{lvl}_summary"
-                out[label] = cnt[lvl]
-            return out
 
         all_nodes: list[Any] = []
         document_ids: list[str] = []
@@ -325,12 +293,7 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
             tmp_path = Path(tmpdir)
             for uf in upload_files:
                 assert uf.filename is not None
-                doc_id = _sanitize(uf.filename)
-                base = doc_id
-                suffix = 1
-                while doc_id in document_ids:
-                    doc_id = f"{base}_{suffix}"
-                    suffix += 1
+                doc_id = _unique_document_id(_sanitize_document_id(uf.filename), document_ids)
                 document_ids.append(doc_id)
 
                 ext = Path(uf.filename).suffix.lower()
@@ -338,6 +301,11 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
                 content = await uf.read()
                 if not content:
                     raise HTTPException(status_code=422, detail=f"File {uf.filename} is empty")
+                if not _sniff_ok(content[:8], ext):
+                    raise HTTPException(
+                        status_code=415,
+                        detail=f"File {uf.filename} content does not match its extension",
+                    )
                 tmp_file.write_bytes(content)
 
                 try:
@@ -382,7 +350,7 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
             "total_chunks": total_chunks,
             "tree_stats": {
                 "total_nodes": len(all_nodes),
-                "levels": _levels(all_nodes),
+                "levels": _build_levels_dict(all_nodes),
             },
         }
 
@@ -402,9 +370,15 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
     if not isinstance(document_id, str) or not document_id.strip():
         raise HTTPException(status_code=422, detail="document_id must be a non-empty string")
 
-    nodes = index_document(text, document_id=document_id, source=source)
+    safe_doc_id = re.sub(r"[^a-zA-Z0-9_-]", "_", document_id).strip("_")[:MAX_DOCUMENT_ID_LENGTH]
+    if not safe_doc_id:
+        raise HTTPException(
+            status_code=422, detail="document_id must contain alphanumeric characters"
+        )
+
+    nodes = index_document(text, document_id=safe_doc_id, source=source)
     return {
-        "document_id": document_id,
+        "document_id": safe_doc_id,
         "nodes_indexed": len(nodes),
         "nodes": [n.to_dict() for n in nodes[:20]],
     }
@@ -423,3 +397,7 @@ def main() -> None:  # pragma: no cover
         port=settings.api_port,
         reload=settings.api_reload,
     )
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

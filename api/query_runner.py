@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+import generation
 from config import settings
 from db.logger import init_db, log_query
 from embeddings import embed_text
@@ -83,6 +84,8 @@ def execute_query(
             retrieval_depth=decision.retrieval_depth,
             filters=filters,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"retrieval failed: {exc}") from exc
 
@@ -94,6 +97,8 @@ def execute_query(
             continue
         try:
             module_results.append(mod(req_id, query_text, retrieved))
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"module {name} failed: {exc}") from exc
 
@@ -101,8 +106,6 @@ def execute_query(
     try:
         active_llm = llm_client
         if active_llm is None and getattr(settings, "llm_enabled", False):
-            import generation
-
             try:
                 active_llm = generation.create_llm_client()
             except Exception as exc:
@@ -113,6 +116,8 @@ def execute_query(
                 )
                 active_llm = None
         final = synthesize(req_id, query_text, retrieved, module_results, llm_client=active_llm)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"generation failed: {exc}") from exc
 
