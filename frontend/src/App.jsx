@@ -3,7 +3,7 @@ import Sidebar from "./components/Sidebar";
 import Feed from "./components/Feed";
 import InputBar from "./components/InputBar";
 import InspectorDrawer from "./components/InspectorDrawer";
-import { pollFileStatus, sendChat, uploadFile, validate } from "./api";
+import { MAX_MB, fetchHealth, pollFileStatus, sendChat, uploadFile, validate } from "./api";
 import "./styles.css";
 
 const newSession = () => ({
@@ -32,6 +32,8 @@ export default function App() {
   const [text, setText] = useState("");
   const [notice, setNotice] = useState("");
   const [drag, setDrag] = useState(false);
+  const [maxUploadMb, setMaxUploadMb] = useState(MAX_MB);
+  const [health, setHealth] = useState(null);
 
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [activeTab, setActiveTab] = useState("sources");
@@ -49,6 +51,22 @@ export default function App() {
       // ignore storage failure
     }
   }, [theme]);
+
+  useEffect(() => {
+    let activeFetch = true;
+    fetchHealth()
+      .then((data) => {
+        if (!activeFetch || !data) return;
+        setHealth(data);
+        if (Number.isFinite(data.max_upload_mb) && data.max_upload_mb > 0) {
+          setMaxUploadMb(data.max_upload_mb);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      activeFetch = false;
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e) => {
@@ -84,7 +102,7 @@ export default function App() {
 
   const addFiles = async (list) => {
     const targetSessionId = active.id;
-    const { accepted, errors } = validate(list, active.attachments);
+    const { accepted, errors } = validate(list, active.attachments, maxUploadMb);
     if (errors.length) {
       setNotice(errors.join(" "));
     }
@@ -387,6 +405,7 @@ export default function App() {
         <Feed
           messages={active.messages}
           busy={Boolean(active.busy)}
+          health={health}
           selectedMessageId={focusedMessageId || activeInspectorMessage?.id}
           onFocusMessage={(id) => {
             setFocusedMessageId(id);
@@ -430,6 +449,7 @@ export default function App() {
               }))
             }
             hasFiles={active.attachments.length > 0}
+            maxMb={maxUploadMb}
           />
         </footer>
       </main>

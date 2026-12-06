@@ -160,7 +160,14 @@ export default function MessageItem({
             {message.text}
           </ReactMarkdown>
         ) : busy ? (
-          <span className="thinking-indicator">Synthesizing…</span>
+          <span className="thinking-indicator">
+            <span className="thinking-dots" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+            </span>
+            Synthesizing…
+          </span>
         ) : (
           <span className="stopped-indicator">Stopped.</span>
         )}

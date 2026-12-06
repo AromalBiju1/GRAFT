@@ -10,6 +10,7 @@ const STARTERS = [
 export default function Feed({
   messages,
   busy,
+  health,
   selectedMessageId,
   onFocusMessage,
   onSelectCitation,
@@ -48,6 +49,16 @@ export default function Feed({
           </div>
           <h2>What would you like to explore?</h2>
           <p>Adaptive hierarchical retrieval across indexed documents or your own uploads.</p>
+          {health && (
+            <div className="status-pill">
+              <span className="status-dot" />
+              <span>
+                {health.llm_in_use && health.llm_provider
+                  ? `${health.llm_provider} connected`
+                  : "Deterministic mode"}
+              </span>
+            </div>
+          )}
           <div className="starter-list">
             {STARTERS.map((prompt) => (
               <button
@@ -56,7 +67,8 @@ export default function Feed({
                 className="starter-chip"
                 onClick={() => onSelectStarter?.(prompt)}
               >
-                {prompt}
+                <span className="starter-arrow" aria-hidden="true">→</span>
+                <span>{prompt}</span>
               </button>
             ))}
           </div>

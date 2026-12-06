@@ -1,7 +1,13 @@
 const BASE_URL = import.meta.env?.VITE_API_URL ?? "";
 
 export const ACCEPT = ".pdf,.docx,.txt";
-export const MAX_MB = 10;
+export const MAX_MB = 100;
+
+export async function fetchHealth() {
+  const res = await fetch(`${BASE_URL}/health`);
+  if (!res.ok) return null;
+  return res.json();
+}
 const OK = [
   "application/pdf",
   "application/x-pdf",
@@ -111,17 +117,19 @@ export function sendChat({ prompt, fileIds = [], onEvent, onError, onDone }) {
   return () => xhr.abort();
 }
 
-export function validate(list, existing = []) {
+export function validate(list, existing = [], maxMb = MAX_MB) {
   const accepted = [];
   const errors = [];
   for (const file of list) {
     const ext = getExtension(file.name);
-    const isAllowedType = ALLOWED_EXTS.includes(ext) && (!file.type || OK.includes(file.type) || file.type === "application/octet-stream");
+    const isAllowedType =
+      ALLOWED_EXTS.includes(ext) &&
+      (!file.type || OK.includes(file.type) || file.type === "application/octet-stream");
 
     if (!isAllowedType) {
       errors.push(`${file.name}: use PDF, DOCX or TXT.`);
-    } else if (file.size > MAX_MB * 2 ** 20) {
-      errors.push(`${file.name}: larger than ${MAX_MB} MB.`);
+    } else if (file.size > maxMb * 2 ** 20) {
+      errors.push(`${file.name}: larger than ${maxMb} MB.`);
     } else if (
       existing.some(
         (e) => e.state !== "failed" && e.file?.name === file.name && e.file?.size === file.size

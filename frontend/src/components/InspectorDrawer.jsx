@@ -129,6 +129,12 @@ export default function InspectorDrawer({
                       {item.page != null && <span>· p. {item.page}</span>}
                     </div>
 
+                    {scorePct !== null && (
+                      <div className="source-score-track" aria-hidden="true">
+                        <div className="source-score-fill" style={{ width: `${scorePct}%` }} />
+                      </div>
+                    )}
+
                     <p className={`source-excerpt ${isExpanded ? "expanded" : ""}`}>
                       {item.text || "No text snippet available."}
                     </p>

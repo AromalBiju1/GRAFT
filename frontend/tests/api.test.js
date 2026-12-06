@@ -12,16 +12,24 @@ test("getExtension handles missing dots, leading dots, and uppercase", () => {
 test("validate accepts pdf/docx/txt including generic octet-stream and empty mime", () => {
   const files = [
     { name: "paper.pdf", type: "application/pdf", size: 1024 },
-    { name: "notes.txt", type: "application/octet-stream", size: 512 },
+    { name: "notes.txt", type: "application/octet-stream", size: 15 * 1024 * 1024 },
     { name: "blankmime.docx", type: "", size: 2048 },
     { name: "malware.exe", type: "application/octet-stream", size: 100 },
-    { name: "huge.pdf", type: "application/pdf", size: 11 * 1024 * 1024 },
+    { name: "huge.pdf", type: "application/pdf", size: 101 * 1024 * 1024 },
   ];
   const { accepted, errors } = validate(files, []);
   assert.equal(accepted.length, 3);
   assert.equal(errors.length, 2);
   assert.match(errors[0], /use PDF, DOCX or TXT/);
-  assert.match(errors[1], /larger than 10 MB/);
+  assert.match(errors[1], /larger than 100 MB/);
+
+  const custom = validate(
+    [{ name: "big.pdf", type: "application/pdf", size: 150 * 1024 * 1024 }],
+    [],
+    200
+  );
+  assert.equal(custom.accepted.length, 1);
+  assert.equal(custom.errors.length, 0);
 });
 
 test("validate allows retrying a failed upload with the same name and size", () => {
