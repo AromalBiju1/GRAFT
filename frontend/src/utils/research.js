@@ -33,7 +33,8 @@ export function formatBibTeX(evidence = []) {
     if (seen.has(key)) return;
     seen.add(key);
 
-    const title = ev.source ? `Document Source: ${ev.source}` : `Corpus Passage ${idx + 1}`;
+    const safeSource = ev.source ? String(ev.source).replace(/["{}]/g, "") : "";
+    const title = safeSource ? `Document Source: ${safeSource}` : `Corpus Passage ${idx + 1}`;
     const levelStr = formatLevelShort(ev.level);
     const scoreStr = Number.isFinite(ev.score)
       ? `${(ev.score * 100).toFixed(1)}% similarity`

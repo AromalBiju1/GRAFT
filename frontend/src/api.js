@@ -47,7 +47,7 @@ export function uploadFile(file, onProgress) {
   });
 }
 
-export async function pollFileStatus(fid, maxAttempts = 60, intervalMs = 500) {
+export async function pollFileStatus(fid, maxAttempts = 120, intervalMs = 500) {
   for (let i = 0; i < maxAttempts; i++) {
     const res = await fetch(`${BASE_URL}/api/files/${fid}`);
     if (!res.ok) {
@@ -69,7 +69,7 @@ export function sendChat({ prompt, fileIds = [], onEvent, onError, onDone }) {
   let buf = "";
 
   const parse = () => {
-    buf += xhr.responseText.slice(seen);
+    buf += xhr.responseText.slice(seen).replace(/\r\n/g, "\n");
     seen = xhr.responseText.length;
     const parts = buf.split("\n\n");
     buf = parts.pop() ?? "";
@@ -122,7 +122,11 @@ export function validate(list, existing = []) {
       errors.push(`${file.name}: use PDF, DOCX or TXT.`);
     } else if (file.size > MAX_MB * 2 ** 20) {
       errors.push(`${file.name}: larger than ${MAX_MB} MB.`);
-    } else if (existing.some((e) => e.file?.name === file.name && e.file?.size === file.size)) {
+    } else if (
+      existing.some(
+        (e) => e.state !== "failed" && e.file?.name === file.name && e.file?.size === file.size
+      )
+    ) {
       continue;
     } else {
       accepted.push({ id: crypto.randomUUID(), file, state: "queued" });

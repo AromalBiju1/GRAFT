@@ -24,6 +24,16 @@ test("validate accepts pdf/docx/txt including generic octet-stream and empty mim
   assert.match(errors[1], /larger than 10 MB/);
 });
 
+test("validate allows retrying a failed upload with the same name and size", () => {
+  const existing = [{ id: "1", state: "failed", file: { name: "retry.pdf", size: 1024 } }];
+  const { accepted, errors } = validate(
+    [{ name: "retry.pdf", type: "application/pdf", size: 1024 }],
+    existing
+  );
+  assert.equal(errors.length, 0);
+  assert.equal(accepted.length, 1);
+});
+
 test("fmtSize formats KB and MB cleanly", () => {
   assert.equal(fmtSize(100), "1 KB");
   assert.equal(fmtSize(2048), "2 KB");
@@ -68,7 +78,7 @@ test("sendChat parses SSE meta, token, and error frames via XMLHttpRequest", asy
     send(body) {
       this.body = JSON.parse(body);
       this.responseText =
-        'event: meta\ndata: {"routing":{"complexity":"simple","retrieval_depth":0},"evidence":[{"source":"a.pdf"}],"latency_ms":12.3}\n\n' +
+        'event: meta\r\ndata: {"routing":{"complexity":"simple","retrieval_depth":0},"evidence":[{"source":"a.pdf"}],"latency_ms":12.3}\r\n\r\n' +
         'event: token\ndata: {"text":"Hello "}\n\n' +
         'event: token\ndata: {"t":"world"}\n\n' +
         'event: done\ndata: {}\n\n';

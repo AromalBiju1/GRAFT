@@ -12,6 +12,8 @@ const newSession = () => ({
   messages: [],
   attachments: [],
   scope: "all",
+  scopeLocked: false,
+  busy: false,
 });
 
 function readInitialTheme() {
@@ -28,7 +30,6 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [theme, setTheme] = useState(readInitialTheme);
   const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [drag, setDrag] = useState(false);
 
@@ -37,7 +38,7 @@ export default function App() {
   const [focusedMessageId, setFocusedMessageId] = useState(null);
   const [focusedEvidenceIndex, setFocusedEvidenceIndex] = useState(null);
 
-  const cancelRef = useRef(null);
+  const cancelMapRef = useRef({});
   const dragDepth = useRef(0);
 
   useEffect(() => {
@@ -48,6 +49,17 @@ export default function App() {
       // ignore storage failure
     }
   }, [theme]);
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        setInspectorOpen(false);
+        setSidebarOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const active = sessions.find((s) => s.id === activeId) || sessions[0];
 
@@ -88,7 +100,10 @@ export default function App() {
 
     patchSession(targetSessionId, (s) => ({
       ...s,
-      attachments: [...s.attachments, ...queuedItems],
+      attachments: [
+        ...s.attachments.filter((f) => f.state !== "failed"),
+        ...queuedItems,
+      ],
     }));
 
     for (const item of queuedItems) {
@@ -115,7 +130,7 @@ export default function App() {
 
         patchSession(targetSessionId, (s) => ({
           ...s,
-          scope: "files",
+          scope: s.scopeLocked ? s.scope : "files",
           attachments: s.attachments.map((f) =>
             f.id === item.id ? { ...f, state: "ready" } : f
           ),
@@ -140,13 +155,14 @@ export default function App() {
         ...s,
         attachments: nextAttachments,
         scope: stillHasReady ? s.scope : "all",
+        scopeLocked: stillHasReady ? s.scopeLocked : false,
       };
     });
   };
 
   const send = (overridePrompt) => {
     const prompt = (typeof overridePrompt === "string" ? overridePrompt : text).trim();
-    if (!prompt || busy) return;
+    if (!prompt || active.busy) return;
 
     const sessionId = active.id;
     const aid = crypto.randomUUID();
@@ -156,6 +172,7 @@ export default function App() {
 
     patchSession(sessionId, (s) => ({
       ...s,
+      busy: true,
       title: s.title === "New chat" ? prompt.slice(0, 38) : s.title,
       messages: [
         ...s.messages,
@@ -181,7 +198,6 @@ export default function App() {
     setFocusedEvidenceIndex(null);
     if (typeof overridePrompt !== "string") setText("");
     setNotice("");
-    setBusy(true);
 
     const updateAssistant = (fn) =>
       patchSession(sessionId, (s) => ({
@@ -189,7 +205,7 @@ export default function App() {
         messages: s.messages.map((m) => (m.id === aid ? fn(m) : m)),
       }));
 
-    cancelRef.current = sendChat({
+    cancelMapRef.current[sessionId] = sendChat({
       prompt,
       fileIds: queryFileIds,
       onEvent: (ev, d) => {
@@ -226,8 +242,8 @@ export default function App() {
         setNotice(msg);
       },
       onDone: () => {
-        setBusy(false);
-        cancelRef.current = null;
+        patchSession(sessionId, (s) => ({ ...s, busy: false }));
+        delete cancelMapRef.current[sessionId];
       },
     });
   };
@@ -248,7 +264,8 @@ export default function App() {
     setInspectorOpen(true);
   };
 
-  const handleOpenInspector = (tab) => {
+  const handleOpenInspector = (tab, evidenceIdx = null) => {
+    setFocusedEvidenceIndex(evidenceIdx);
     if (tab) setActiveTab(tab);
     setInspectorOpen(true);
   };
@@ -280,6 +297,16 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      {(sidebarOpen || inspectorOpen) && (
+        <div
+          className="drawer-backdrop"
+          onClick={() => {
+            setSidebarOpen(false);
+            setInspectorOpen(false);
+          }}
+        />
+      )}
+
       <Sidebar
         open={sidebarOpen}
         onToggle={() => setSidebarOpen((o) => !o)}
@@ -359,9 +386,12 @@ export default function App() {
 
         <Feed
           messages={active.messages}
-          busy={busy}
+          busy={Boolean(active.busy)}
           selectedMessageId={focusedMessageId || activeInspectorMessage?.id}
-          onFocusMessage={setFocusedMessageId}
+          onFocusMessage={(id) => {
+            setFocusedMessageId(id);
+            setFocusedEvidenceIndex(null);
+          }}
           onSelectCitation={handleSelectCitation}
           onOpenInspector={handleOpenInspector}
           onSelectStarter={(starter) => send(starter)}
@@ -385,15 +415,19 @@ export default function App() {
             value={text}
             onChange={setText}
             onSend={() => send()}
-            onStop={() => cancelRef.current?.()}
+            onStop={() => cancelMapRef.current[active.id]?.()}
             onPick={addFiles}
             onRemoveFile={removeAttachment}
             files={active.attachments}
-            busy={busy}
+            busy={Boolean(active.busy)}
             canSend={Boolean(text.trim())}
             scope={active.scope}
             onScopeChange={(nextScope) =>
-              patchSession(active.id, (s) => ({ ...s, scope: nextScope }))
+              patchSession(active.id, (s) => ({
+                ...s,
+                scope: nextScope,
+                scopeLocked: true,
+              }))
             }
             hasFiles={active.attachments.length > 0}
           />

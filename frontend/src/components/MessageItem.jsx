@@ -2,7 +2,7 @@ import { Children, cloneElement, isValidElement, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import { copyToClipboard, exportMarkdownReport } from "../utils/research";
 
-function linkifyCitations(node, evidence, onSelect) {
+function linkifyCitations(node, evidence, onSelect, keyGen) {
   if (typeof node === "string") {
     const parts = [];
     const regex = /\[(\d+)\]/g;
@@ -20,7 +20,7 @@ function linkifyCitations(node, evidence, onSelect) {
       }
       parts.push(
         <button
-          key={`cite-${match.index}-${citeNum}`}
+          key={`cite-${keyGen.next++}-${citeNum}`}
           type="button"
           className="cite-pill"
           title={evidence[evidenceIdx]?.source || `Source ${citeNum}`}
@@ -43,20 +43,24 @@ function linkifyCitations(node, evidence, onSelect) {
   }
 
   if (Array.isArray(node)) {
-    return node.map((child, idx) =>
+    return node.flatMap((child) =>
       typeof child === "string" || isValidElement(child)
-        ? linkifyCitations(child, evidence, onSelect)
+        ? linkifyCitations(child, evidence, onSelect, keyGen)
         : child
     );
   }
 
-  if (isValidElement(node) && node.props?.children != null) {
-    return cloneElement(node, {
-      ...node.props,
-      children: Children.map(node.props.children, (child) =>
-        linkifyCitations(child, evidence, onSelect)
-      ),
-    });
+  if (isValidElement(node)) {
+    // Never mutate inline code, pre blocks, or anchor links with <button> pills.
+    if (node.type === "code" || node.type === "pre" || node.type === "a") {
+      return node;
+    }
+    if (node.props?.children != null) {
+      const mapped = Children.toArray(node.props.children).flatMap((child) =>
+        linkifyCitations(child, evidence, onSelect, keyGen)
+      );
+      return cloneElement(node, { ...node.props }, ...mapped);
+    }
   }
 
   return node;
@@ -79,8 +83,8 @@ export default function MessageItem({
         <div className="msg-user-bubble">
           {message.files?.length > 0 && (
             <div className="msg-user-files">
-              {message.files.map((name) => (
-                <span key={name} className="msg-file-tag">
+              {message.files.map((name, idx) => (
+                <span key={`${idx}-${name}`} className="msg-file-tag">
                   {name}
                 </span>
               ))}
@@ -113,11 +117,17 @@ export default function MessageItem({
     }
   };
 
+  const keyGen = { next: 0 };
   const renderMarkdownWithCites = (children) =>
-    linkifyCitations(children, evidence, (idx) => {
-      onFocusMessage?.(message.id);
-      onSelectCitation?.(idx);
-    });
+    linkifyCitations(
+      children,
+      evidence,
+      (idx) => {
+        onFocusMessage?.(message.id);
+        onSelectCitation?.(idx);
+      },
+      keyGen
+    );
 
   const complexityLabel = routing.complexity
     ? routing.complexity.charAt(0).toUpperCase() + routing.complexity.slice(1)
@@ -139,6 +149,12 @@ export default function MessageItem({
               blockquote: ({ children }) => (
                 <blockquote>{renderMarkdownWithCites(children)}</blockquote>
               ),
+              h1: ({ children }) => <h1>{renderMarkdownWithCites(children)}</h1>,
+              h2: ({ children }) => <h2>{renderMarkdownWithCites(children)}</h2>,
+              h3: ({ children }) => <h3>{renderMarkdownWithCites(children)}</h3>,
+              h4: ({ children }) => <h4>{renderMarkdownWithCites(children)}</h4>,
+              td: ({ children }) => <td>{renderMarkdownWithCites(children)}</td>,
+              th: ({ children }) => <th>{renderMarkdownWithCites(children)}</th>,
             }}
           >
             {message.text}
@@ -158,7 +174,7 @@ export default function MessageItem({
             onClick={(e) => {
               e.stopPropagation();
               onFocusMessage?.(message.id);
-              onOpenInspector?.("sources");
+              onOpenInspector?.("sources", null);
             }}
             title="View sources and retrieval trace"
           >
@@ -189,7 +205,7 @@ export default function MessageItem({
               onClick={(e) => {
                 e.stopPropagation();
                 onFocusMessage?.(message.id);
-                onOpenInspector?.("trace");
+                onOpenInspector?.("trace", null);
               }}
             >
               Trace

@@ -12,7 +12,8 @@ export default function AttachmentTray({ files, onRemove }) {
           </span>
           <span className="attachment-status">
             {f.state === "uploading" && `${f.progress ?? 0}%`}
-            {f.state === "processing" && "Indexing…"}
+            {(f.state === "queued" || f.state === "uploaded") && "Queued…"}
+            {(f.state === "processing" || f.state === "parsing") && "Indexing…"}
             {f.state === "ready" && fmtSize(f.file?.size || 0)}
             {f.state === "failed" && (f.error || "Failed")}
           </span>

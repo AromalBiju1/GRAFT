@@ -49,8 +49,8 @@ export default function Sidebar({ open, onToggle, sessions, activeId, onSelect, 
             <div className="sidebar-section">
               <span className="sidebar-label">Session files</span>
               <ul className="sidebar-list">
-                {files.map((name) => (
-                  <li key={name} className="sidebar-file" title={name}>
+                {files.map((name, idx) => (
+                  <li key={`${idx}-${name}`} className="sidebar-file" title={name}>
                     {name}
                   </li>
                 ))}

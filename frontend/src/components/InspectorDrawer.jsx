@@ -18,6 +18,10 @@ export default function InspectorDrawer({
   const latency = activeMessage?.latency_ms;
 
   useEffect(() => {
+    setExpanded(new Set());
+  }, [activeMessage?.id]);
+
+  useEffect(() => {
     if (focusedEvidenceIndex !== null && activeTab === "sources") {
       const el = document.getElementById(`evidence-item-${focusedEvidenceIndex}`);
       el?.scrollIntoView({ behavior: "smooth", block: "center" });

@@ -19,11 +19,12 @@ test("formatLevelShort formats RAPTOR levels cleanly", () => {
   assert.equal(formatLevelShort(2), "L2 · Root");
 });
 
-test("formatBibTeX renders entries for evidence", () => {
+test("formatBibTeX renders entries for evidence and strips braces from source", () => {
   const out = formatBibTeX([
-    { source: "1706.pdf", level: 0, score: 0.912, text: "Attention is all you need." },
+    { source: '1706{"test"}.pdf', level: 0, score: 0.912, text: "Attention is all you need." },
   ]);
-  assert.match(out, /@misc\{1706_pdf_0_1,/);
+  assert.match(out, /@misc\{1706__test___pdf_0_1,/);
+  assert.match(out, /title = \{Document Source: 1706test\.pdf\}/);
   assert.match(out, /91\.2% similarity/);
 });
 
