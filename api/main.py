@@ -23,8 +23,10 @@ import generation
 from api.query_runner import MODULE_REGISTRY, execute_query
 from api.routes.analytics import router as analytics_router
 from api.schemas import EvidenceItem, HealthResponse, QueryRequest, QueryResponse
+from api.uploads import ensure_upload_dir
 from api.uploads import router as uploads_router
 from config import settings
+from db.logger import init_db, mark_stale_uploads_failed
 from embeddings import active_provider, collection_name, embed_text, embedding_dim
 from indexing.config import MAX_DOCUMENT_ID_LENGTH
 from indexing.pipeline import build_tree, index_document, persist_tree_nodes
@@ -99,6 +101,9 @@ def _warmup() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     configure_logging()
+    ensure_upload_dir()
+    init_db()
+    mark_stale_uploads_failed()
     if settings.warmup_on_startup:
         _warmup()
     yield

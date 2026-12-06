@@ -1,6 +1,11 @@
+"""File upload and SSE chat endpoints for GRAFT."""
+
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
+import time
 import uuid
 from pathlib import Path
 from typing import Annotated, Any
@@ -9,17 +14,69 @@ from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from config import settings
+from db.logger import (
+    create_upload,
+    get_upload,
+    get_uploads_by_ids,
+    init_db,
+    update_upload_status,
+)
+
 router = APIRouter(prefix="/api")
-FILES: dict[str, dict] = {}  # in-memory for now; persist later via db/logger.py
+# Legacy in-memory fallback used only when tests inject entries directly.
+FILES: dict[str, dict[str, Any]] = {}
 logger = logging.getLogger(__name__)
-UPLOAD_DIR = Path("data/uploads")
 MAX_UPLOAD_MB = 10
+CHAT_FILE_WAIT_TIMEOUT_SECONDS = 60.0
 ALLOWED_EXT = {".pdf", ".docx", ".txt"}
 ALLOWED_MIME = {
     "application/pdf",
+    "application/x-pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "text/plain",
 }
+GENERIC_MIME = {"", "application/octet-stream"}
+
+
+def _upload_dir() -> Path:
+    return Path(settings.upload_dir)
+
+
+def ensure_upload_dir() -> Path:
+    """Ensure the configured upload directory exists and is writable."""
+    target = _upload_dir()
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(f"Cannot prepare upload directory {target}: {exc}") from exc
+    return target
+
+
+def _public_record(rec: dict[str, Any]) -> dict[str, Any]:
+    """Strip internal filesystem paths before returning upload metadata to clients."""
+    return {
+        "id": rec["id"],
+        "name": rec["name"],
+        "size": rec["size"],
+        "status": rec["status"],
+        "error": rec.get("error"),
+    }
+
+
+def _get_record(fid: str) -> dict[str, Any] | None:
+    if fid in FILES:
+        return FILES[fid]
+    init_db()
+    return get_upload(fid)
+
+
+def _set_status(fid: str, status: str, error: str | None = None) -> None:
+    if fid in FILES:
+        FILES[fid]["status"] = status
+        FILES[fid]["error"] = error
+    init_db()
+    update_upload_status(fid, status, error=error)
 
 
 def _sniff_ok(head: bytes, ext: str) -> bool:
@@ -33,12 +90,12 @@ def _sniff_ok(head: bytes, ext: str) -> bool:
 @router.post("/files", status_code=201)
 async def upload(bg: BackgroundTasks, file: Annotated[UploadFile, File(...)]):
     ext = Path(file.filename or "").suffix.lower()
-    if ext not in ALLOWED_EXT or file.content_type not in ALLOWED_MIME:
+    ctype = (file.content_type or "").split(";", 1)[0].strip().lower()
+    if ext not in ALLOWED_EXT or (ctype not in ALLOWED_MIME and ctype not in GENERIC_MIME):
         raise HTTPException(415, "Only PDF, DOCX or TXT files are supported")
 
     fid = uuid.uuid4().hex
-    dest = UPLOAD_DIR / f"{fid}{ext}"  # never use the client filename on disk
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest = ensure_upload_dir() / f"{fid}{ext}"  # never use the client filename on disk
 
     limit = MAX_UPLOAD_MB * 1024 * 1024
     size, head = 0, b""
@@ -57,44 +114,50 @@ async def upload(bg: BackgroundTasks, file: Annotated[UploadFile, File(...)]):
         dest.unlink(missing_ok=True)
         raise HTTPException(415, "File is empty or its content doesn't match its type")
 
-    FILES[fid] = {
-        "id": fid,
-        "name": Path(file.filename).name,
-        "size": size,
-        "path": str(dest),
-        "status": "uploaded",
-        "error": None,
-    }
+    safe_name = Path(file.filename or f"{fid}{ext}").name
+    init_db()
+    record = create_upload(
+        upload_id=fid,
+        name=safe_name,
+        size=size,
+        path=dest,
+        status="uploaded",
+    )
     bg.add_task(_process, fid)
-    return FILES[fid]
+    return _public_record(record)
 
 
-async def _process(fid: str):
-    rec = FILES[fid]
-    rec["status"] = "parsing"
+async def _process(fid: str) -> None:
+    rec = _get_record(fid)
+    if rec is None:
+        return
+    _set_status(fid, "parsing", error=None)
     try:
         from indexing.ingest import parse_document
         from indexing.pipeline import index_document
 
-        ext = Path(rec["path"]).suffix.lower()
+        file_path = Path(rec["path"])
+        ext = file_path.suffix.lower()
         if ext == ".txt":
-            text = Path(rec["path"]).read_text(encoding="utf-8", errors="replace")
+            text = file_path.read_text(encoding="utf-8", errors="replace")
         else:
             # Parse raw text and let index_document chunk it once. Chunking here
             # and again inside index_document duplicated overlap passages and
             # pushed those duplicates to the top of retrieval results.
-            text = await asyncio.to_thread(parse_document, rec["path"])
+            text = await asyncio.to_thread(parse_document, file_path)
         await asyncio.to_thread(index_document, text, document_id=fid, source=rec["name"])
-        rec["status"] = "ready"
-    except Exception as e:
-        rec["status"], rec["error"] = "failed", str(e)
+        _set_status(fid, "ready", error=None)
+    except Exception as exc:
+        logger.warning("Background indexing failed for upload %s: %s", fid, exc)
+        _set_status(fid, "failed", error=str(exc))
 
 
 @router.get("/files/{fid}")
 def file_status(fid: str):
-    if fid not in FILES:
+    rec = _get_record(fid)
+    if rec is None:
         raise HTTPException(404, "Unknown file")
-    return FILES[fid]
+    return _public_record(rec)
 
 
 class ChatReq(BaseModel):
@@ -120,24 +183,37 @@ def run_query(prompt: str, doc_ids: list[str]) -> dict[str, Any]:
 
 @router.post("/chat")
 async def chat(req: ChatReq):
+    if not req.prompt or not req.prompt.strip():
+        raise HTTPException(status_code=422, detail="prompt must not be empty")
+
     async def events():
         try:
             for fid in req.file_ids:
-                while FILES.get(fid, {}).get("status") in ("uploaded", "parsing"):
-                    status = FILES[fid]["status"]
+                deadline = time.monotonic() + CHAT_FILE_WAIT_TIMEOUT_SECONDS
+                rec = _get_record(fid)
+                while rec and rec.get("status") in ("uploaded", "parsing"):
+                    if time.monotonic() >= deadline:
+                        yield _sse("error", {"message": "Timed out waiting for document indexing"})
+                        return
+                    status = rec["status"]
                     yield _sse("status", {"file": fid, "status": status, "state": status})
-                    await asyncio.sleep(0.5)
-                if FILES.get(fid, {}).get("status") != "ready":
-                    reason = FILES.get(fid, {}).get("error") or "unknown file"
+                    await asyncio.sleep(0.25)
+                    rec = _get_record(fid)
+                if not rec or rec.get("status") != "ready":
+                    reason = (rec or {}).get("error") or "unknown file"
                     yield _sse("error", {"message": f"Could not process document: {reason}"})
                     return
 
             result = await asyncio.to_thread(run_query, req.prompt, req.file_ids)
             evidence = result.get("evidence") or []
+            init_db()
+            records_by_id = get_uploads_by_ids(req.file_ids)
             for ev in evidence:
                 doc_id = ev.get("document_id") or ev.get("source")
-                if doc_id and doc_id in FILES:
-                    ev["source"] = FILES[doc_id]["name"]
+                if doc_id:
+                    rec = FILES.get(doc_id) or records_by_id.get(doc_id)
+                    if rec:
+                        ev["source"] = rec["name"]
 
             yield _sse(
                 "meta",
@@ -153,8 +229,10 @@ async def chat(req: ChatReq):
                 sep = " " if i < len(words) - 1 else ""
                 token_str = word + sep
                 yield _sse("token", {"t": token_str, "text": token_str})
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0)
             yield _sse("done", {})
+        except HTTPException as exc:
+            yield _sse("error", {"message": str(exc.detail)})
         except Exception:
             logger.exception("Chat stream failed")
             yield _sse("error", {"message": "Something went wrong while processing the chat"})

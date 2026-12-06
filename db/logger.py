@@ -1,29 +1,44 @@
-"""Usage:
-from db.logger import init_db, log_query, get_logs
+"""SQLite persistence for query logs and uploaded document metadata.
 
-init_db()  # run once at startup
-log_query(
-    query_text="What are the return policy terms?",
-    system="graft",
-    latency_ms=842,
-    modules_fired=["fact_lookup", "contradiction_detection"],
-    retrieval_depth="leaf",
-    accuracy_flag=None,  # filled in later during benchmarking
-)
-rows = get_logs(system="graft")
+Usage:
+    from db.logger import init_db, log_query, get_logs
+
+    init_db()  # run once at startup
+    log_query(
+        query_text="What are the return policy terms?",
+        system="graft",
+        latency_ms=842,
+        modules_fired=["fact_lookup", "contradiction_detection"],
+        retrieval_depth="leaf",
+        accuracy_flag=None,  # filled in later during benchmarking
+    )
+    rows = get_logs(system="graft")
 """
+
+from __future__ import annotations
 
 import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-DB_PATH = Path(__file__).parent / "graft_logs.db"
+from config import settings
+
+_INITIAL_SETTINGS_DB_PATH = Path(settings.db_path)
+DB_PATH: Path = _INITIAL_SETTINGS_DB_PATH
 VALID_ACCURACY_FLAGS = {"correct", "incorrect", "unscored"}
 
 
-def _validate_accuracy_flag(accuracy_flag: str) -> None:
+def _resolve_db_path() -> Path:
+    """Return the active SQLite path, honouring both settings and test monkeypatches."""
+    if Path(DB_PATH) != _INITIAL_SETTINGS_DB_PATH:
+        return Path(DB_PATH)
+    return Path(settings.db_path)
+
+
+def _validate_accuracy_flag(accuracy_flag: str | None) -> None:
     if accuracy_flag is not None and accuracy_flag not in VALID_ACCURACY_FLAGS:
         raise ValueError(f"accuracy_flag must be one of {sorted(VALID_ACCURACY_FLAGS)} or None")
 
@@ -31,18 +46,20 @@ def _validate_accuracy_flag(accuracy_flag: str) -> None:
 @contextmanager
 def get_connection():
     """Context manager so every caller gets a connection that's always closed."""
-    conn = sqlite3.connect(DB_PATH)
+    db_path = _resolve_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA journal_mode=WAL;")
         yield conn
         conn.commit()
     finally:
         conn.close()
 
 
-def init_db():
-    """Create the query_logs table if it doesn't already exist. Safe to call
-    every time the app starts — it's a no-op if the table is already there."""
+def init_db() -> None:
+    """Create the query_logs and uploads tables if they don't already exist."""
     with get_connection() as conn:
         conn.execute(
             """
@@ -64,31 +81,30 @@ def init_db():
             ON query_logs (system, timestamp DESC)
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS uploads (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
 
 
 def log_query(
     query_text: str,
     system: str,
-    latency_ms: float = None,
-    modules_fired: list[str] = None,
-    retrieval_depth: str = None,
-    accuracy_flag: str = None,
+    latency_ms: float | None = None,
+    modules_fired: list[str] | None = None,
+    retrieval_depth: str | None = None,
+    accuracy_flag: str | None = None,
 ) -> int:
-    """
-    Insert one query log row.
-    Args:
-        query_text: the raw question that was asked
-        system: which system handled it — e.g. "graft" or "baseline"
-        latency_ms: total response time in milliseconds
-        modules_fired: list of specialist module names that activated,
-                        e.g. ["fact_lookup", "multi_hop"]
-        retrieval_depth: which tree level retrieval reached, e.g. "root",
-                          "summary", "leaf" (None until indexing exists)
-        accuracy_flag: "correct" / "incorrect" / "unscored" — usually filled
-                        in later during benchmarking, not at query time
-    Returns:
-        the id of the inserted row
-    """
+    """Insert one query log row and return its row id."""
     _validate_accuracy_flag(accuracy_flag)
     with get_connection() as conn:
         cursor = conn.execute(
@@ -108,12 +124,12 @@ def log_query(
                 accuracy_flag,
             ),
         )
-        return cursor.lastrowid
+        assert cursor.lastrowid is not None
+        return int(cursor.lastrowid)
 
 
-def update_accuracy(log_id: int, accuracy_flag: str) -> None:
-    """Update the accuracy_flag for an existing log row — useful when scoring
-    happens after the fact during benchmarking, not at query time."""
+def update_accuracy(log_id: int, accuracy_flag: str | None) -> None:
+    """Update the accuracy_flag for an existing log row."""
     _validate_accuracy_flag(accuracy_flag)
     with get_connection() as conn:
         cursor = conn.execute(
@@ -124,17 +140,8 @@ def update_accuracy(log_id: int, accuracy_flag: str) -> None:
             raise ValueError(f"No query_logs row found for id={log_id}")
 
 
-def get_logs(system: str = None, limit: int = 100) -> list[dict]:
-    """
-    Fetch logged rows, most recent first.
-
-    Args:
-        system: filter to one system ("graft" or "baseline"), or None for all
-        limit: max rows to return
-
-    Returns:
-        list of dicts, one per row, with modules_fired parsed back into a list
-    """
+def get_logs(system: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    """Fetch logged rows, most recent first."""
     if limit <= 0:
         raise ValueError("limit must be a positive integer")
 
@@ -155,13 +162,83 @@ def get_logs(system: str = None, limit: int = 100) -> list[dict]:
                 (limit,),
             )
 
-        rows = []
+        rows: list[dict[str, Any]] = []
         for row in cursor.fetchall():
             row_dict = dict(row)
             if row_dict["modules_fired"]:
                 row_dict["modules_fired"] = json.loads(row_dict["modules_fired"])
             rows.append(row_dict)
         return rows
+
+
+def create_upload(
+    upload_id: str,
+    name: str,
+    size: int,
+    path: str | Path,
+    status: str = "uploaded",
+) -> dict[str, Any]:
+    """Persist a newly uploaded file record."""
+    created_at = datetime.now(timezone.utc).isoformat()
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO uploads (id, name, size, path, status, error, created_at)
+            VALUES (?, ?, ?, ?, ?, NULL, ?)
+            """,
+            (upload_id, name, size, str(path), status, created_at),
+        )
+    return {
+        "id": upload_id,
+        "name": name,
+        "size": size,
+        "path": str(path),
+        "status": status,
+        "error": None,
+        "created_at": created_at,
+    }
+
+
+def update_upload_status(upload_id: str, status: str, error: str | None = None) -> None:
+    """Update the processing status (and optional error) for an upload."""
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE uploads SET status = ?, error = ? WHERE id = ?",
+            (status, error, upload_id),
+        )
+
+
+def get_upload(upload_id: str) -> dict[str, Any] | None:
+    """Return a single upload record by ID, or None if not found."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def get_uploads_by_ids(upload_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Fetch multiple upload records keyed by ID."""
+    if not upload_ids:
+        return {}
+    placeholders = ",".join("?" for _ in upload_ids)
+    with get_connection() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM uploads WHERE id IN ({placeholders})",
+            tuple(upload_ids),
+        ).fetchall()
+    return {row["id"]: dict(row) for row in rows}
+
+
+def mark_stale_uploads_failed() -> int:
+    """Mark any interrupted in-flight uploads as failed on server startup."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE uploads
+            SET status = 'failed', error = 'Interrupted by server restart'
+            WHERE status IN ('uploaded', 'parsing')
+            """
+        )
+        return int(cursor.rowcount)
 
 
 if __name__ == "__main__":

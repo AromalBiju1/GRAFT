@@ -62,8 +62,9 @@ class Settings(BaseSettings):
     chroma_path: Path = Field(default=Path(".graft/chroma"))
     chroma_collection: str = "graft_tree_nodes"
 
-    # SQLite logger
+    # SQLite logger & uploads
     db_path: Path = Field(default=Path("db/graft_logs.db"))
+    upload_dir: Path = Field(default=Path("data/uploads"))
 
     # API
     api_host: str = "127.0.0.1"
