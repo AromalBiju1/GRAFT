@@ -62,20 +62,25 @@ _WORD_NEGATION_RE = re.compile(
 _WORD_TOKEN_RE = re.compile(r"[\w']+")
 
 
+_CLAUSE_BOUNDARY_RE = re.compile(
+    r"[;!?]|(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\betc)(?<!\bfig)\.\s+",
+    re.I,
+)
+
+
 def _is_negated(match: re.Match[str], query: str) -> bool:
     """True when a negation word sits within the window before *match*.
 
     Looks at the last :data:`NEGATION_WINDOW_WORDS` word tokens preceding the
-    match position within the same sentence/clause (splitting on ``.;!?``).
+    match position within the same sentence/clause (splitting on ``;!?`` or
+    sentence-ending ``. ``, never on decimal points like ``1.5`` or ``v2.0``).
     A negation in an earlier clause or outside that window has no veto:
     "Do not compare A; instead compare B and C" is a genuine comparison request.
     """
     prefix = query[: match.start()]
-    for sep in (".", ";", "!", "?"):
-        idx = prefix.rfind(sep)
-        if idx != -1:
-            prefix = prefix[idx + 1 :]
-    window = _WORD_TOKEN_RE.findall(prefix)[-NEGATION_WINDOW_WORDS:]
+    parts = _CLAUSE_BOUNDARY_RE.split(prefix)
+    clause_prefix = parts[-1] if parts else prefix
+    window = _WORD_TOKEN_RE.findall(clause_prefix)[-NEGATION_WINDOW_WORDS:]
     return bool(_WORD_NEGATION_RE.search(" ".join(window)))
 
 
@@ -94,7 +99,7 @@ def _hint_fires(pattern: re.Pattern[str], query: str) -> bool:
 # intent (see :func:`_is_negated`), so "this is not a comparison" stops
 # inflating the tier the same way a real comparison does.
 _NUMERIC_HINTS = re.compile(
-    r"(\d+[%$€₹]?|\$?\d[\d,]*\.?\d*|\btables?\b|\bcolumns?\b|\bsums?\b|\baverages?\b|\btotals?\b|compare.*\d)",
+    r"(\$?\d[\d,]*(?:\.\d+)?[%$€₹]?|\btables?\b|\bcolumns?\b|\bsums?\b|\baverages?\b|\btotals?\b|compare.*\d)",
     re.I,
 )
 _MULTI_HOP_HINTS = re.compile(

@@ -304,6 +304,12 @@ class TestNegationScoping:
         decision = route(query)
         assert "multi_hop" in decision.activated_modules
 
+    def test_decimals_and_abbreviations_do_not_break_negation_window(self) -> None:
+        """Periods in 1.5%, v2.0, or e.g. must not terminate the negation scope."""
+        assert route("There is no 1.5% difference.").complexity == "simple"
+        assert "multi_hop" not in route("There is no v2.0 comparison.").activated_modules
+        assert "contradiction_detection" not in route("No e.g. conflict exists.").activated_modules
+
 
 class TestRoutingDecision:
     def test_to_dict_returns_exactly_the_contract_keys(self) -> None:
