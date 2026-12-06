@@ -26,8 +26,8 @@ def _sniff_ok(head: bytes, ext: str) -> bool:
     if ext == ".pdf":
         return head.startswith(b"%PDF")
     if ext == ".docx":
-        return head.startswith(b"PK")       # docx is a zip container
-    return b"\x00" not in head              # txt: no NUL bytes
+        return head.startswith(b"PK")  # docx is a zip container
+    return b"\x00" not in head  # txt: no NUL bytes
 
 
 @router.post("/files", status_code=201)
@@ -37,7 +37,7 @@ async def upload(bg: BackgroundTasks, file: Annotated[UploadFile, File(...)]):
         raise HTTPException(415, "Only PDF, DOCX or TXT files are supported")
 
     fid = uuid.uuid4().hex
-    dest = UPLOAD_DIR / f"{fid}{ext}"       # never use the client filename on disk
+    dest = UPLOAD_DIR / f"{fid}{ext}"  # never use the client filename on disk
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     limit = MAX_UPLOAD_MB * 1024 * 1024
@@ -57,8 +57,14 @@ async def upload(bg: BackgroundTasks, file: Annotated[UploadFile, File(...)]):
         dest.unlink(missing_ok=True)
         raise HTTPException(415, "File is empty or its content doesn't match its type")
 
-    FILES[fid] = {"id": fid, "name": Path(file.filename).name, "size": size,
-                  "path": str(dest), "status": "uploaded", "error": None}
+    FILES[fid] = {
+        "id": fid,
+        "name": Path(file.filename).name,
+        "size": size,
+        "path": str(dest),
+        "status": "uploaded",
+        "error": None,
+    }
     bg.add_task(_process, fid)
     return FILES[fid]
 
@@ -133,12 +139,15 @@ async def chat(req: ChatReq):
                 if doc_id and doc_id in FILES:
                     ev["source"] = FILES[doc_id]["name"]
 
-            yield _sse("meta", {
-                "routing": result.get("routing"),
-                "evidence": evidence,
-                "module_results": result.get("module_results") or [],
-                "latency_ms": result.get("latency_ms"),
-            })
+            yield _sse(
+                "meta",
+                {
+                    "routing": result.get("routing"),
+                    "evidence": evidence,
+                    "module_results": result.get("module_results") or [],
+                    "latency_ms": result.get("latency_ms"),
+                },
+            )
             words = result["answer"].split(" ")
             for i, word in enumerate(words):
                 sep = " " if i < len(words) - 1 else ""

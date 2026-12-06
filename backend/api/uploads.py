@@ -3,6 +3,7 @@
 Events: status {file, state}, token {text}, error {message}, done {}.
 Wire-up points marked TODO(graft) adapt to your existing modules.
 """
+
 import asyncio
 import json
 import logging
@@ -17,8 +18,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-UPLOAD_DIR = Path("data/uploads")          # move to config.py
-MAX_BYTES = 10 * 1024 * 1024               # 10 MB, configurable
+UPLOAD_DIR = Path("data/uploads")  # move to config.py
+MAX_BYTES = 10 * 1024 * 1024  # 10 MB, configurable
 MAX_FILES = 5
 ALLOWED = {
     "application/pdf": ".pdf",
@@ -60,6 +61,7 @@ def ingest_file(path: Path) -> str:
         indexing.pipeline.<index_fn>(text, source=path.name)
     """
     from indexing import ingest, pipeline  # noqa
+
     raise NotImplementedError("connect indexing.ingest / indexing.pipeline here")
 
 
@@ -91,8 +93,10 @@ async def chat(
         for p in saved:
             p.unlink(missing_ok=True)
         status_code = 415 if "type" in str(e) else 413
-        detail = "Unsupported file type. Use PDF, DOCX or TXT." if status_code == 415 else (
-            f"File is larger than {MAX_BYTES // 2**20} MB."
+        detail = (
+            "Unsupported file type. Use PDF, DOCX or TXT."
+            if status_code == 415
+            else (f"File is larger than {MAX_BYTES // 2**20} MB.")
         )
         return JSONResponse({"detail": detail}, status_code=status_code)
 
@@ -100,7 +104,7 @@ async def chat(
         try:
             for p in saved:
                 yield sse("status", {"file": p.name, "state": "processing"})
-                await asyncio.to_thread(ingest_file, p)   # keeps the event loop free
+                await asyncio.to_thread(ingest_file, p)  # keeps the event loop free
                 yield sse("status", {"file": p.name, "state": "ready"})
             if prompt.strip():
                 async for piece in answer_stream(prompt):
@@ -118,6 +122,7 @@ async def chat(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
 
 # api/main.py:  from api.uploads import router as uploads_router; app.include_router(uploads_router)
 # Requires: pip install python-multipart

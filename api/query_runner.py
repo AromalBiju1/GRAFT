@@ -40,16 +40,20 @@ def to_evidence_dicts(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
         meta = ev.get("metadata") or {}
         doc_id = meta.get("document_id") or ev.get("document_id")
         source = meta.get("source") or ev.get("source") or doc_id
-        items.append({
-            "source": source,
-            "page": meta.get("page") or ev.get("page"),
-            "chunk_id": ev.get("chunk_id") or meta.get("chunk_id"),
-            "node_id": meta.get("node_id") or ev.get("node_id"),
-            "level": meta.get("level") if isinstance(meta.get("level"), int) else ev.get("level"),
-            "score": ev.get("score"),
-            "text": (ev.get("text") or "")[:600] if ev.get("text") else None,
-            "document_id": doc_id,
-        })
+        items.append(
+            {
+                "source": source,
+                "page": meta.get("page") or ev.get("page"),
+                "chunk_id": ev.get("chunk_id") or meta.get("chunk_id"),
+                "node_id": meta.get("node_id") or ev.get("node_id"),
+                "level": meta.get("level")
+                if isinstance(meta.get("level"), int)
+                else ev.get("level"),
+                "score": ev.get("score"),
+                "text": (ev.get("text") or "")[:600] if ev.get("text") else None,
+                "document_id": doc_id,
+            }
+        )
     return items
 
 
@@ -98,6 +102,7 @@ def execute_query(
         active_llm = llm_client
         if active_llm is None and getattr(settings, "llm_enabled", False):
             import generation
+
             try:
                 active_llm = generation.create_llm_client()
             except Exception as exc:
@@ -130,8 +135,7 @@ def execute_query(
 
     evidence_raw = final.get("evidence") or retrieved
     module_results_dicts = [
-        m.to_dict() if hasattr(m, "to_dict") else dict(m)
-        for m in module_results
+        m.to_dict() if hasattr(m, "to_dict") else dict(m) for m in module_results
     ]
     return {
         "request_id": req_id,

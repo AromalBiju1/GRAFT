@@ -123,8 +123,12 @@ class IndexingPipelineSmokeTests(unittest.TestCase):
             # Build tree also via high-level helper for one file to ensure both paths work
             if file_path == self.sample_files[0]:
                 nodes_via_text = build_tree(
-                    text, document_id=file_path.stem, source=file_path.name,
-                    chunk_size=200, chunk_overlap=20, cluster_size=4,
+                    text,
+                    document_id=file_path.stem,
+                    source=file_path.name,
+                    chunk_size=200,
+                    chunk_overlap=20,
+                    cluster_size=4,
                 )
                 self.assertEqual(len(nodes), len(nodes_via_text))
 
@@ -169,7 +173,8 @@ class IndexingPipelineSmokeTests(unittest.TestCase):
             self.assertIsNotNone(leaf.parent_id, f"Leaf {leaf.node_id} should have parent_id")
             assert leaf.parent_id is not None
             self.assertIn(
-                leaf.parent_id, node_by_id,
+                leaf.parent_id,
+                node_by_id,
                 f"parent_id {leaf.parent_id} not found for leaf {leaf.node_id}",
             )
             parent = node_by_id[leaf.parent_id]
@@ -249,7 +254,8 @@ class IndexingEndpointSmokeTests(unittest.TestCase):
         for p in files[:count]:
             data = p.read_bytes()
             mime = (
-                "application/pdf" if p.suffix.lower() == ".pdf"
+                "application/pdf"
+                if p.suffix.lower() == ".pdf"
                 else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             )
             result.append((p.name, data, mime))
@@ -265,8 +271,11 @@ class IndexingEndpointSmokeTests(unittest.TestCase):
             bio = io.BytesIO()
             doc.save(bio)
             result.append(
-                (f"generated_{len(result)}.docx", bio.getvalue(),
-                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                (
+                    f"generated_{len(result)}.docx",
+                    bio.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
             )
         return result
 
@@ -278,102 +287,102 @@ class IndexingEndpointSmokeTests(unittest.TestCase):
 
         # Use a temp Chroma persist path for endpoint to avoid polluting .graft/chroma
         # Patch both possible import locations to use temp dir
-        with tempfile.TemporaryDirectory() as tmpdir, patch(
-            "api.routes.indexing.DEFAULT_PERSIST_PATH", Path(tmpdir)
-        ), patch(
-            "api.routes.indexing.ChromaVectorStore",
-            lambda persist_path=tmpdir, collection_name="graft_tree_nodes": ChromaVectorStore(
-                persist_path=tmpdir, collection_name=collection_name
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("api.routes.indexing.DEFAULT_PERSIST_PATH", Path(tmpdir)),
+            patch(
+                "api.routes.indexing.ChromaVectorStore",
+                lambda persist_path=tmpdir, collection_name="graft_tree_nodes": ChromaVectorStore(
+                    persist_path=tmpdir, collection_name=collection_name
+                ),
             ),
         ):
-                # Also patch api.main settings if needed (for graft app path)
-                client = self._client_for_app(backend_app)
-                resp = client.post(
-                    "/index",
-                    files={"files": (filename, content, mime)},
-                )
-                self.assertEqual(resp.status_code, 200, resp.text)
-                data = resp.json()
-                self.assertEqual(data.get("status"), "success")
-                self.assertIn("document_ids", data)
-                self.assertIn("total_chunks", data)
-                self.assertIn("tree_stats", data)
-                self.assertGreater(data["total_chunks"], 0)
-                self.assertGreater(data["tree_stats"]["total_nodes"], 0)
-                self.assertIn("levels", data["tree_stats"])
-                levels = data["tree_stats"]["levels"]
-                # Must have leaf level and at least one higher level
-                self.assertIn("0_leaf", levels)
-                has_summary = any(k.endswith("_summary") or k.endswith("_root") for k in levels)
-                self.assertTrue(has_summary, f"Expected summary/root level, got {levels}")
-                # document_ids should match uploaded file stem sanitized (contains filename stem)
-                self.assertEqual(len(data["document_ids"]), 1)
+            # Also patch api.main settings if needed (for graft app path)
+            client = self._client_for_app(backend_app)
+            resp = client.post(
+                "/index",
+                files={"files": (filename, content, mime)},
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            data = resp.json()
+            self.assertEqual(data.get("status"), "success")
+            self.assertIn("document_ids", data)
+            self.assertIn("total_chunks", data)
+            self.assertIn("tree_stats", data)
+            self.assertGreater(data["total_chunks"], 0)
+            self.assertGreater(data["tree_stats"]["total_nodes"], 0)
+            self.assertIn("levels", data["tree_stats"])
+            levels = data["tree_stats"]["levels"]
+            # Must have leaf level and at least one higher level
+            self.assertIn("0_leaf", levels)
+            has_summary = any(k.endswith("_summary") or k.endswith("_root") for k in levels)
+            self.assertTrue(has_summary, f"Expected summary/root level, got {levels}")
+            # document_ids should match uploaded file stem sanitized (contains filename stem)
+            self.assertEqual(len(data["document_ids"]), 1)
 
-                # Verify persistence by querying temp store directly
-                store = ChromaVectorStore(persist_path=tmpdir)
-                try:
-                    query_vec = _stub_embedding("test")
-                    n_expect = data["tree_stats"]["total_nodes"]
-                    results = store.query(query_vec, n_results=n_expect + 5)
-                    self.assertGreaterEqual(len(results), data["total_chunks"])
-                    # Ensure at least one leaf and one summary persisted
-                    leaf_count = sum(1 for r in results if r["metadata"].get("level") == 0)
-                    self.assertGreaterEqual(leaf_count, 1)
-                    summary_count = sum(1 for r in results if r["metadata"].get("level", 0) > 0)
-                    self.assertGreaterEqual(summary_count, 1)
-                finally:
-                    store.close()
+            # Verify persistence by querying temp store directly
+            store = ChromaVectorStore(persist_path=tmpdir)
+            try:
+                query_vec = _stub_embedding("test")
+                n_expect = data["tree_stats"]["total_nodes"]
+                results = store.query(query_vec, n_results=n_expect + 5)
+                self.assertGreaterEqual(len(results), data["total_chunks"])
+                # Ensure at least one leaf and one summary persisted
+                leaf_count = sum(1 for r in results if r["metadata"].get("level") == 0)
+                self.assertGreaterEqual(leaf_count, 1)
+                summary_count = sum(1 for r in results if r["metadata"].get("level", 0) > 0)
+                self.assertGreaterEqual(summary_count, 1)
+            finally:
+                store.close()
 
     def test_post_index_multipart_multiple_files(self) -> None:
         if backend_app is None:
             self.skipTest("backend.app not importable")
         files_to_upload = self._pick_files_for_upload(2)
-        with tempfile.TemporaryDirectory() as tmpdir, patch(
-            "api.routes.indexing.DEFAULT_PERSIST_PATH", Path(tmpdir)
-        ), patch(
-            "api.routes.indexing.ChromaVectorStore",
-            lambda persist_path=tmpdir, collection_name="graft_tree_nodes": ChromaVectorStore(
-                persist_path=tmpdir, collection_name=collection_name
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("api.routes.indexing.DEFAULT_PERSIST_PATH", Path(tmpdir)),
+            patch(
+                "api.routes.indexing.ChromaVectorStore",
+                lambda persist_path=tmpdir, collection_name="graft_tree_nodes": ChromaVectorStore(
+                    persist_path=tmpdir, collection_name=collection_name
+                ),
             ),
         ):
-                client = self._client_for_app(backend_app)
-                # Build files list for TestClient: list of tuples
-                files = [
-                    ("files", (name, content, mime)) for name, content, mime in files_to_upload
-                ]
-                resp = client.post("/index", files=files)
-                self.assertEqual(resp.status_code, 200, resp.text)
-                data = resp.json()
-                self.assertEqual(data["status"], "success")
-                self.assertEqual(len(data["document_ids"]), 2)
-                self.assertGreaterEqual(data["total_chunks"], 2)
-                self.assertGreater(data["tree_stats"]["total_nodes"], data["total_chunks"])
-                # Tree should have root level
-                levels = data["tree_stats"]["levels"]
-                max_lvl_key = max(levels.keys(), key=lambda k: int(k.split("_")[0]))
-                self.assertTrue(max_lvl_key.endswith("_root"))
+            client = self._client_for_app(backend_app)
+            # Build files list for TestClient: list of tuples
+            files = [("files", (name, content, mime)) for name, content, mime in files_to_upload]
+            resp = client.post("/index", files=files)
+            self.assertEqual(resp.status_code, 200, resp.text)
+            data = resp.json()
+            self.assertEqual(data["status"], "success")
+            self.assertEqual(len(data["document_ids"]), 2)
+            self.assertGreaterEqual(data["total_chunks"], 2)
+            self.assertGreater(data["tree_stats"]["total_nodes"], data["total_chunks"])
+            # Tree should have root level
+            levels = data["tree_stats"]["levels"]
+            max_lvl_key = max(levels.keys(), key=lambda k: int(k.split("_")[0]))
+            self.assertTrue(max_lvl_key.endswith("_root"))
 
-                # Spot-check persistence: every leaf should be queryable
-                store = ChromaVectorStore(persist_path=tmpdir)
-                try:
-                    # Query with embedding from persisted text to verify parent-child metadata
-                    sample_vec = _stub_embedding("sample")
-                    n_expect = data["tree_stats"]["total_nodes"]
-                    results = store.query(sample_vec, n_results=n_expect + 5)
-                    self.assertEqual(len(results), data["tree_stats"]["total_nodes"])
-                    # Validate parent_id references
-                    by_id = {r["chunk_id"]: r for r in results}
-                    for r in results:
-                        pid = r["metadata"].get("parent_id", "")
-                        if pid:
-                            self.assertIn(pid, by_id, f"Parent {pid} missing for {r['chunk_id']}")
-                            parent = by_id[pid]
-                            # Parent level should be child level +1
-                            self.assertEqual(
-                                parent["metadata"]["level"], r["metadata"]["level"] + 1
-                            )
-                finally:
-                    store.close()
+            # Spot-check persistence: every leaf should be queryable
+            store = ChromaVectorStore(persist_path=tmpdir)
+            try:
+                # Query with embedding from persisted text to verify parent-child metadata
+                sample_vec = _stub_embedding("sample")
+                n_expect = data["tree_stats"]["total_nodes"]
+                results = store.query(sample_vec, n_results=n_expect + 5)
+                self.assertEqual(len(results), data["tree_stats"]["total_nodes"])
+                # Validate parent_id references
+                by_id = {r["chunk_id"]: r for r in results}
+                for r in results:
+                    pid = r["metadata"].get("parent_id", "")
+                    if pid:
+                        self.assertIn(pid, by_id, f"Parent {pid} missing for {r['chunk_id']}")
+                        parent = by_id[pid]
+                        # Parent level should be child level +1
+                        self.assertEqual(parent["metadata"]["level"], r["metadata"]["level"] + 1)
+            finally:
+                store.close()
 
     def test_post_index_rejects_unsupported_type(self) -> None:
         if backend_app is None:
@@ -400,26 +409,28 @@ class IndexingEndpointSmokeTests(unittest.TestCase):
         filename, content, mime = files_to_upload[0]
         # api.main resolves ChromaVectorStore through indexing.vector_store,
         # so that is what has to be patched to redirect the store to tmpdir.
-        with tempfile.TemporaryDirectory() as tmpdir, patch(
-            "config.settings.chroma_path", Path(tmpdir)
-        ), patch(
-            "indexing.vector_store.ChromaVectorStore",
-            lambda persist_path=tmpdir, collection_name="graft_tree_nodes": ChromaVectorStore(
-                persist_path=tmpdir, collection_name=collection_name
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("config.settings.chroma_path", Path(tmpdir)),
+            patch(
+                "indexing.vector_store.ChromaVectorStore",
+                lambda persist_path=tmpdir, collection_name="graft_tree_nodes": ChromaVectorStore(
+                    persist_path=tmpdir, collection_name=collection_name
+                ),
             ),
         ):
-                client = self._client_for_app(graft_app)
-                resp = client.post(
-                    "/index",
-                    files={"files": (filename, content, mime)},
-                )
-                # Graft endpoint should handle multipart and return success
-                if resp.status_code == 200:
-                    data = resp.json()
-                    # May be multipart response or legacy json; check for multipart shape
-                    if "status" in data and data.get("status") == "success":
-                        self.assertIn("document_ids", data)
-                        self.assertIn("total_chunks", data)
+            client = self._client_for_app(graft_app)
+            resp = client.post(
+                "/index",
+                files={"files": (filename, content, mime)},
+            )
+            # Graft endpoint should handle multipart and return success
+            if resp.status_code == 200:
+                data = resp.json()
+                # May be multipart response or legacy json; check for multipart shape
+                if "status" in data and data.get("status") == "success":
+                    self.assertIn("document_ids", data)
+                    self.assertIn("total_chunks", data)
 
 
 if __name__ == "__main__":

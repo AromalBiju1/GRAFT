@@ -62,7 +62,6 @@ _WORD_NEGATION_RE = re.compile(
 _WORD_TOKEN_RE = re.compile(r"[\w']+")
 
 
-
 def _is_negated(match: re.Match[str], query: str) -> bool:
     """True when a negation word sits within the window before *match*.
 
@@ -71,7 +70,7 @@ def _is_negated(match: re.Match[str], query: str) -> bool:
     brevity earlier … now compare A and B" is a genuine comparison request.
     """
     prefix = query[: match.start()]
-    window = _WORD_TOKEN_RE.findall(prefix)[-(NEGATION_WINDOW_WORDS + 1):]
+    window = _WORD_TOKEN_RE.findall(prefix)[-(NEGATION_WINDOW_WORDS + 1) :]
     return bool(_WORD_NEGATION_RE.search(" ".join(window)))
 
 
@@ -79,6 +78,7 @@ def _hint_fires(pattern: re.Pattern[str], query: str) -> bool:
     """Whether *pattern* matches *query* with a non-negated hit."""
     match = pattern.search(query)
     return match is not None and not _is_negated(match, query)
+
 
 # Intent hints. These use word *stems* followed by ``\w*`` rather than
 # ``\b<word>\b``: a bare ``\bconflict\b`` does not match "conflicts", which
@@ -138,7 +138,6 @@ _OPERATION_HINTS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
 )
-
 
 
 @dataclass(slots=True)

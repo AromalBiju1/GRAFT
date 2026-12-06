@@ -20,7 +20,9 @@ class TreeNodeTests(unittest.TestCase):
 
     def test_parent_child_linking(self) -> None:
         parent = TreeNode(
-            node_id="parent", text="Summary", level=1,
+            node_id="parent",
+            text="Summary",
+            level=1,
             child_ids=["child_1", "child_2"],
         )
         children = [
@@ -37,19 +39,26 @@ class TreeNodeTests(unittest.TestCase):
 
     def test_to_dict_matches_serialization_contract(self) -> None:
         node = TreeNode(
-            node_id="summary", text="Summary", level=1,
-            embedding=[0.1, 0.2], parent_id="root", child_ids=["leaf"],
+            node_id="summary",
+            text="Summary",
+            level=1,
+            embedding=[0.1, 0.2],
+            parent_id="root",
+            child_ids=["leaf"],
             metadata={"document_id": "doc_001", "page": 1},
         )
 
-        self.assertEqual(node.to_dict(), {
-            "node_id": "summary",
-            "text": "Summary",
-            "level": 1,
-            "parent_id": "root",
-            "child_ids": ["leaf"],
-            "metadata": {"document_id": "doc_001", "page": 1},
-        })
+        self.assertEqual(
+            node.to_dict(),
+            {
+                "node_id": "summary",
+                "text": "Summary",
+                "level": 1,
+                "parent_id": "root",
+                "child_ids": ["leaf"],
+                "metadata": {"document_id": "doc_001", "page": 1},
+            },
+        )
         self.assertNotIn("embedding", node.to_dict())
 
     def test_defaults_are_independent_between_nodes(self) -> None:

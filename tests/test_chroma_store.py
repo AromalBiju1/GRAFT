@@ -58,9 +58,7 @@ class ChromaVectorStoreTests(unittest.TestCase):
             {"node_id": "node_summary", "level": 1},
         )
 
-        results = self.store.query(
-            [1.0, 0.0, 0.0], n_results=5, filters={"level": 1}
-        )
+        results = self.store.query([1.0, 0.0, 0.0], n_results=5, filters={"level": 1})
 
         self.assertEqual([result["chunk_id"] for result in results], ["chunk_summary"])
         self.assertTrue(all(result["metadata"]["level"] == 1 for result in results))

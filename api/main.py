@@ -59,6 +59,7 @@ def _build_llm_client() -> Any | None:
         )
         return None
 
+
 #: Upload-specific chunking. Smaller than the indexing default so freshly
 #: uploaded PDFs produce useful leaf granularity without a re-index.
 UPLOAD_CHUNK_SIZE_TOKENS = 200
@@ -67,6 +68,7 @@ UPLOAD_CLUSTER_SIZE = 4
 
 # MODULE_REGISTRY is re-exported from api.query_runner for backwards compatibility
 __all__ = ["MODULE_REGISTRY", "app"]
+
 
 def _warmup() -> None:
     """Load the embedder and open the Chroma collection before serving traffic.
@@ -242,6 +244,7 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
         # --- Multipart branch: file uploads ---
         form = await request.form()
         upload_files: list[UploadFile] = []
+
         # Robust detection: starlette stores files as UploadFile-like objects;
         # fastapi.UploadFile may not be identical to starlette's, so use duck typing.
         def _is_file_like(obj: object) -> bool:
@@ -400,8 +403,11 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
         "nodes_indexed": len(nodes),
         "nodes": [n.to_dict() for n in nodes[:20]],
     }
+
+
 app.include_router(uploads_router)
 app.include_router(analytics_router)
+
 
 def main() -> None:  # pragma: no cover
     import uvicorn

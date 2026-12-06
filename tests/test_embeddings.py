@@ -49,9 +49,7 @@ def _model_available() -> bool:
 
 REAL_MODEL_AVAILABLE = _model_available()
 REAL_MODEL_SKIP_REASON = "sentence-transformers model unavailable (offline CI)"
-requires_real_model = pytest.mark.skipif(
-    not REAL_MODEL_AVAILABLE, reason=REAL_MODEL_SKIP_REASON
-)
+requires_real_model = pytest.mark.skipif(not REAL_MODEL_AVAILABLE, reason=REAL_MODEL_SKIP_REASON)
 
 
 # NOTE: ``stub_provider`` now lives in ``tests/conftest.py`` as a shared

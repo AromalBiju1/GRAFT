@@ -1,17 +1,18 @@
 """Usage:
-    from db.logger import init_db, log_query, get_logs
+from db.logger import init_db, log_query, get_logs
 
-    init_db()  # run once at startup
-    log_query(
-        query_text="What are the return policy terms?",
-        system="graft",
-        latency_ms=842,
-        modules_fired=["fact_lookup", "contradiction_detection"],
-        retrieval_depth="leaf",
-        accuracy_flag=None,  # filled in later during benchmarking
-    )
-    rows = get_logs(system="graft")
+init_db()  # run once at startup
+log_query(
+    query_text="What are the return policy terms?",
+    system="graft",
+    latency_ms=842,
+    modules_fired=["fact_lookup", "contradiction_detection"],
+    retrieval_depth="leaf",
+    accuracy_flag=None,  # filled in later during benchmarking
+)
+rows = get_logs(system="graft")
 """
+
 import json
 import sqlite3
 from contextlib import contextmanager
@@ -24,9 +25,7 @@ VALID_ACCURACY_FLAGS = {"correct", "incorrect", "unscored"}
 
 def _validate_accuracy_flag(accuracy_flag: str) -> None:
     if accuracy_flag is not None and accuracy_flag not in VALID_ACCURACY_FLAGS:
-        raise ValueError(
-            f"accuracy_flag must be one of {sorted(VALID_ACCURACY_FLAGS)} or None"
-        )
+        raise ValueError(f"accuracy_flag must be one of {sorted(VALID_ACCURACY_FLAGS)} or None")
 
 
 @contextmanager

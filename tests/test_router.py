@@ -245,8 +245,7 @@ class TestNegationScoping:
         tier gate.
         """
         query = (
-            "List every total mentioned and confirm there is no conflict "
-            "between the two reports."
+            "List every total mentioned and confirm there is no conflict between the two reports."
         )
         decision = route(query)
         assert decision.complexity == "complex"
@@ -286,9 +285,10 @@ class TestNegationScoping:
     def test_genuine_hints_unaffected_by_the_window(self) -> None:
         """Positive phrasing keeps firing: the window only vetoes negations."""
         assert route("Are there any conflicts in the document?").complexity == "moderate"
-        assert "contradiction_detection" in route(
-            "Are there any conflicts in the document?"
-        ).activated_modules
+        assert (
+            "contradiction_detection"
+            in route("Are there any conflicts in the document?").activated_modules
+        )
         assert "multi_hop" in route("Compare the two documents.").activated_modules
 
 
@@ -318,6 +318,8 @@ class TestRoutingDecision:
         )
         assert decision.complexity == "simple"
         assert decision.to_dict()["retrieval_depth"] == 0
+
+
 class TestThresholds:
     @pytest.fixture
     def thresholds(self) -> tuple[float, float]:
@@ -344,9 +346,9 @@ class TestThresholds:
 
     def test_score_exactly_at_thresholds(self, monkeypatch, thresholds) -> None:
         """Classify scores equal to either threshold as moderate."""
-    # Boundary semantics: the simple threshold is exclusive (score == lo is
-    # moderate) and the complex threshold is also exclusive (score == hi is
-    # still moderate). Complex requires score strictly above hi.
+        # Boundary semantics: the simple threshold is exclusive (score == lo is
+        # moderate) and the complex threshold is also exclusive (score == hi is
+        # still moderate). Complex requires score strictly above hi.
         lo, hi = thresholds
         assert self._at(monkeypatch, lo)[0] == "moderate"
         assert self._at(monkeypatch, hi)[0] == "moderate"

@@ -79,9 +79,7 @@ class TestNumericReasoning:
         assert result.result["operands"] == [1200.0, 900.0]
 
     def test_currency_and_magnitude_are_normalized(self) -> None:
-        context = [
-            passage("a", "Revenue was $1.2 million in 2023 and $300,000 in 2024.", 0.9)
-        ]
+        context = [passage("a", "Revenue was $1.2 million in 2023 and $300,000 in 2024.", 0.9)]
         result = NumericReasoningModule()(REQUEST_ID, "what is the total revenue", context)
 
         assert result.result["result"] == 1_500_000.0

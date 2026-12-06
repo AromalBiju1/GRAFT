@@ -231,8 +231,7 @@ class ChromaVectorStore:
         if not embedding:
             raise ValueError("embedding must not be empty")
         if any(
-            isinstance(value, bool) or not isinstance(value, (int, float))
-            for value in embedding
+            isinstance(value, bool) or not isinstance(value, (int, float)) for value in embedding
         ):
             raise TypeError("embedding must contain only numbers")
         return [float(value) for value in embedding]

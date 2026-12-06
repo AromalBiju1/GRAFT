@@ -147,9 +147,7 @@ def find_python() -> str:
 
     virtual_env = os.environ.get("VIRTUAL_ENV")
     if virtual_env:
-        candidate = Path(virtual_env) / (
-            "Scripts/python.exe" if IS_WINDOWS else "bin/python"
-        )
+        candidate = Path(virtual_env) / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
         if candidate.is_file():
             return str(candidate)
 
@@ -498,16 +496,9 @@ def check_ollama_model(ollama: str | None, config: Config) -> None:
         return
     if result.returncode != 0:
         return
-    installed = {
-        line.split()[0]
-        for line in result.stdout.splitlines()[1:]
-        if line.split()
-    }
+    installed = {line.split()[0] for line in result.stdout.splitlines()[1:] if line.split()}
     if config.ollama_model not in installed:
-        warn(
-            f"model {config.ollama_model} is not pulled; "
-            f"run: ollama pull {config.ollama_model}"
-        )
+        warn(f"model {config.ollama_model} is not pulled; run: ollama pull {config.ollama_model}")
 
 
 def start_llamacpp(config: Config) -> None:
@@ -591,10 +582,7 @@ def start_api(config: Config, python_exe: str) -> None:
         warn("restart the API separately to pick up LLM_ENABLED/LLM_PROVIDER changes")
         return
     if port_open(connect_host(config.api_host), config.api_port):
-        die(
-            f"port {config.api_port} is occupied by a service that is not GRAFT "
-            "(no /health)"
-        )
+        die(f"port {config.api_port} is occupied by a service that is not GRAFT (no /health)")
 
     info(f"starting API at {http_base(config.api_host, config.api_port)}")
     cmd = [
@@ -724,10 +712,7 @@ def main() -> int:
             elif config.llm_provider in {"groq", "gemini", "openai"}:
                 check_hosted_key(config)
             elif config.llm_provider == "local":
-                warn(
-                    "LLM_PROVIDER=local needs an injected callable; "
-                    "no local server was started"
-                )
+                warn("LLM_PROVIDER=local needs an injected callable; no local server was started")
             else:
                 die(f"unknown LLM_PROVIDER: {config.llm_provider}")
         else:
