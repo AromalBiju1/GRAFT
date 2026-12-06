@@ -35,10 +35,17 @@ def _model_available() -> bool:
     would) let a transient load failure silently drop three tests from a run
     that otherwise passed, which hides lost coverage.
 
+    Respects ``settings.embedding_provider`` so environments forcing the stub
+    provider (e.g. ``EMBEDDING_PROVIDER=stub`` in CI) skip real-model checks
+    without attempting a heavy model load or running real-model assertions
+    against stub vectors.
+
     The probe reuses the session-cached model (see ``tests/conftest.py``) and
     only resets between attempts when the first load actually failed, so
     collection does not pay for — or evict — an already-loaded model.
     """
+    if settings.embedding_provider != "sentence-transformers":
+        return False
     if _load_model() is not None:
         return True
     import embeddings as _emb
@@ -48,7 +55,7 @@ def _model_available() -> bool:
 
 
 REAL_MODEL_AVAILABLE = _model_available()
-REAL_MODEL_SKIP_REASON = "sentence-transformers model unavailable (offline CI)"
+REAL_MODEL_SKIP_REASON = "sentence-transformers provider disabled or model unavailable"
 requires_real_model = pytest.mark.skipif(not REAL_MODEL_AVAILABLE, reason=REAL_MODEL_SKIP_REASON)
 
 
@@ -164,3 +171,10 @@ class TestCollectionName:
         real_name = collection_name()
         if active_provider() == "sentence-transformers":
             assert real_name != stub_name
+
+    def test_model_available_returns_false_when_stub_provider_configured(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Stub provider environments must skip real-model checks cleanly."""
+        monkeypatch.setattr(settings, "embedding_provider", "stub")
+        assert _model_available() is False
