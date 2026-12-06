@@ -3,7 +3,6 @@
 Provides:
   GET  /health          liveness + version
   POST /query           gated GRAFT pipeline
-  POST /baseline/query  flat baseline for benchmarking
   POST /index           ingest raw text into the tree + vector store
 """
 
@@ -12,7 +11,6 @@ from __future__ import annotations
 import logging
 import re
 import time
-import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,22 +20,15 @@ from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 import generation
+from api.query_runner import MODULE_REGISTRY, execute_query
 from api.routes.analytics import router as analytics_router
 from api.schemas import EvidenceItem, HealthResponse, QueryRequest, QueryResponse
 from api.uploads import router as uploads_router
 from config import settings
-from db.logger import init_db, log_query
 from embeddings import active_provider, collection_name, embed_text, embedding_dim
-from generation import synthesize
 from indexing.config import MAX_DOCUMENT_ID_LENGTH
 from indexing.pipeline import build_tree, index_document, persist_tree_nodes
 from logging_config import configure_logging
-from modules.contradiction_detection import ContradictionDetectionModule
-from modules.fact_lookup import FactLookupModule
-from modules.multi_hop import MultiHopModule
-from modules.numeric_reasoning import NumericReasoningModule
-from retrieval import retrieve
-from router import route
 from vector_store import ChromaVectorStore
 from version import __version__
 
@@ -73,12 +64,8 @@ UPLOAD_CHUNK_SIZE_TOKENS = 200
 UPLOAD_CHUNK_OVERLAP_TOKENS = 20
 UPLOAD_CLUSTER_SIZE = 4
 
-MODULE_REGISTRY: dict[str, Any] = {
-    "fact_lookup": FactLookupModule(),
-    "multi_hop": MultiHopModule(),
-    "numeric_reasoning": NumericReasoningModule(),
-    "contradiction_detection": ContradictionDetectionModule(),
-}
+# MODULE_REGISTRY is re-exported from api.query_runner for backwards compatibility
+__all__ = ["MODULE_REGISTRY", "app"]
 
 def _warmup() -> None:
     """Load the embedder and open the Chroma collection before serving traffic.
@@ -124,10 +111,43 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+def _cors_origins() -> list[str]:
+    """Parse ``CORS_ORIGINS`` into a browser-usable origin list.
+
+    Accepts a comma-separated list and trims whitespace, so every one of
+    ``ORIGIN_A,ORIGIN_B``, ``ORIGIN_A, ORIGIN_B`` and a single origin works.
+    An empty value (or any item ``*``) becomes ``["*"]`` to preserve the
+    dev/demo allow-all behaviour without any extra env var needed -- a
+    wildcard mixed into an otherwise-explicit list is treated as allow-all,
+    never as an extra allowed origin.
+    """
+    raw = (settings.cors_origins or "").strip()
+    if not raw or raw == "*":
+        return ["*"]
+    items = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    if "*" in items:
+        return ["*"]
+    return items
+
+
+def _cors_config() -> tuple[list[str], bool]:
+    """Return ``(allowed_origins, allow_credentials)`` for the CORS middleware.
+
+    Per the CORS spec an ``Access-Control-Allow-Origin: *`` response cannot be
+    combined with credentialed requests (browsers reject the pair), so wildcard
+    mode forces credentials off. Explicit origin lists keep credentials allowed.
+    """
+    origins = _cors_origins()
+    return origins, origins != ["*"]
+
+
+_cors_allowed_origins, _cors_allow_credentials = _cors_config()
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_allowed_origins,
+    allow_credentials=_cors_allow_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -184,69 +204,21 @@ def health() -> HealthResponse:
 
 @app.post("/query", response_model=QueryResponse)
 def query(req: QueryRequest) -> QueryResponse:
-    if not req.query or not req.query.strip():
-        raise HTTPException(status_code=422, detail="query must not be empty")
-
-    request_id = req.request_id or f"req_{uuid.uuid4().hex[:10]}"
-    t0 = time.perf_counter()
-
-    # 1. Route
-    decision = route(req.query, retrieval_depth_override=req.retrieval_depth)
-
-    # 2. Retrieve
-    q_emb = _embed_query_stub(req.query)
-    try:
-        retrieved = retrieve(
-            q_emb,
-            n_results=5,
-            retrieval_depth=decision.retrieval_depth,
-            filters=req.filters,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"retrieval failed: {exc}") from exc
-
-    # 3. Specialist modules (only activated ones)
-    module_results = []
-    for name in decision.activated_modules:
-        mod = MODULE_REGISTRY.get(name)
-        if mod is None:
-            continue
-        try:
-            module_results.append(mod(request_id, req.query, retrieved))
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"module {name} failed: {exc}") from exc
-
-    # 4. Generation
-    try:
-        llm_client = _build_llm_client()
-        final = synthesize(request_id, req.query, retrieved, module_results, llm_client=llm_client)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"generation failed: {exc}") from exc
-
-    latency_ms = (time.perf_counter() - t0) * 1000.0
-
-    # 5. Optional logging. A logging failure must not fail the user's query,
-    #    but it must not vanish silently either.
-    try:
-        init_db()
-        log_query(
-            query_text=req.query,
-            system="graft",
-            latency_ms=latency_ms,
-            modules_fired=decision.activated_modules,
-            retrieval_depth=str(decision.retrieval_depth),
-        )
-    except Exception as exc:
-        logger.warning(
-            "Query logging failed for request %s: %s: %s", request_id, type(exc).__name__, exc
-        )
-
+    llm_client = _build_llm_client()
+    res = execute_query(
+        query_text=req.query,
+        request_id=req.request_id,
+        retrieval_depth_override=req.retrieval_depth,
+        filters=req.filters,
+        llm_client=llm_client,
+    )
     return QueryResponse(
-        request_id=request_id,
-        answer=str(final.get("answer", "")),
-        evidence=_to_evidence_items(final.get("evidence") or retrieved),
-        routing=decision.to_dict(),
-        latency_ms=round(latency_ms, 2),
+        request_id=res["request_id"],
+        answer=res["answer"],
+        evidence=_to_evidence_items(res["evidence"]),
+        routing=res["routing"],
+        module_results=res.get("module_results", []),
+        latency_ms=res["latency_ms"],
     )
 
 

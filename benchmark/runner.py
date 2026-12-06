@@ -699,7 +699,10 @@ def run_setup(
             setup,
         )
         score, skipped = _judge_score_for_answer(
-            rec.query, rec.expected_answer, out["answer"], resolved_judge_client
+            rec.query,
+            rec.expected_answer,
+            out["answer"],
+            resolved_judge_client,
         )
         rows.append(
             {
@@ -806,7 +809,11 @@ def run_ablation(
     }
     per_setup = {
         setup.name: run_setup(
-            records, setup, embedder=embedder, retriever=retriever, **_judge_kwargs
+            records,
+            setup,
+            embedder=embedder,
+            retriever=retriever,
+            **_judge_kwargs,
         )
         for setup in setups
     }
@@ -1011,12 +1018,20 @@ def main(
 
     if args.ablation:
         results = run_ablation(
-            records, embedder=embedder, retriever=retriever, seed=args.seed, **kwargs
+            records,
+            embedder=embedder,
+            retriever=retriever,
+            seed=args.seed,
+            **kwargs,
         )
         summary = format_ablation_summary(results)
     else:
         results = run_benchmark(
-            records, embedder=embedder, retriever=retriever, seed=args.seed, **kwargs
+            records,
+            embedder=embedder,
+            retriever=retriever,
+            seed=args.seed,
+            **kwargs,
         )
         summary = format_summary(results)
     results["dataset"] = str(args.dataset)
@@ -1175,11 +1190,9 @@ def _default_judge_client() -> Callable[[str], str] | None:
         from config import settings
     except Exception:
         return None
-    provider = (
-        str(getattr(settings, "judge_provider", getattr(settings, "llm_provider", "gemini")))
-        .strip()
-        .lower()
-    )
+    provider = str(
+        getattr(settings, "judge_provider", getattr(settings, "llm_provider", "gemini"))
+    ).strip().lower()
     # alias support
     for attr in ("judge_llm_provider", "llm_judge_provider", "evaluation_provider"):
         val = getattr(settings, attr, None)
