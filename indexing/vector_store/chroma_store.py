@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import threading
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -171,8 +172,16 @@ class ChromaVectorStore:
         if self._closed:
             return
         self._closed = True
-        del self._collection
-        self._client.close()
+        with suppress(AttributeError):
+            del self._collection
+        try:
+            self._client.close()
+        finally:
+            with suppress(AttributeError):
+                del self._client
+            # Break internal SQLite/HNSW reference cycles promptly so Windows
+            # releases file locks before TemporaryDirectory teardown runs.
+            gc.collect()
 
     @classmethod
     def shared(
