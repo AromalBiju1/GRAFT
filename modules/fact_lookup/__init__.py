@@ -215,16 +215,16 @@ def _clip_answer(text: str, terms: set[str]) -> str:
     return snippet[:MAX_ANSWER_CHARS].rstrip()
 
 
-def _extract_answer(text: str, query: str) -> tuple[str, str, set[str]]:
+def _extract_answer(text: str, query: str) -> tuple[str, str, list[str]]:
     """Return ``(answer, selection, matched_terms)`` for one passage."""
     terms = _terms(query)
     sentences = _sentences(text)
     if not sentences:
-        return "", "passage", set()
+        return "", "passage", []
 
     if not terms:
         answer = _clip_answer(text.strip(), terms)
-        return answer, "passage", set()
+        return answer, "passage", []
 
     scores = [_coverage(terms, sentence) for sentence in sentences]
     best_index = max(range(len(sentences)), key=lambda index: (scores[index], -index))
@@ -275,7 +275,7 @@ class FactLookupModule(BaseModule):
         selected: dict[str, Any] | None = None
         answer = ""
         selection = "passage"
-        matched: set[str] = set()
+        matched: list[str] = []
 
         for _, score, _, chunk in ranked:
             text = str(chunk.get("text") or "").strip()

@@ -291,6 +291,19 @@ class TestNegationScoping:
         )
         assert "multi_hop" in route("Compare the two documents.").activated_modules
 
+    def test_negated_compound_operations_do_not_inflate(self) -> None:
+        """Negated operation words must not inflate compound-operation count."""
+        query = "Do not compare and don't explain, just tell me the port."
+        decision = route(query)
+        assert decision.complexity == "simple"
+        assert decision.activated_modules == ["fact_lookup"]
+
+    def test_later_positive_match_fires_even_after_earlier_negation(self) -> None:
+        """An earlier negated match must not shadow a genuine later match."""
+        query = "Do not compare A; instead compare B and C in detail."
+        decision = route(query)
+        assert "multi_hop" in decision.activated_modules
+
 
 class TestRoutingDecision:
     def test_to_dict_returns_exactly_the_contract_keys(self) -> None:

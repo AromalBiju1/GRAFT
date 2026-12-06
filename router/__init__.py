@@ -66,18 +66,22 @@ def _is_negated(match: re.Match[str], query: str) -> bool:
     """True when a negation word sits within the window before *match*.
 
     Looks at the last :data:`NEGATION_WINDOW_WORDS` word tokens preceding the
-    match position. A negation outside that window has no veto: "I asked for
-    brevity earlier … now compare A and B" is a genuine comparison request.
+    match position within the same sentence/clause (splitting on ``.;!?``).
+    A negation in an earlier clause or outside that window has no veto:
+    "Do not compare A; instead compare B and C" is a genuine comparison request.
     """
     prefix = query[: match.start()]
-    window = _WORD_TOKEN_RE.findall(prefix)[-(NEGATION_WINDOW_WORDS + 1) :]
+    for sep in (".", ";", "!", "?"):
+        idx = prefix.rfind(sep)
+        if idx != -1:
+            prefix = prefix[idx + 1 :]
+    window = _WORD_TOKEN_RE.findall(prefix)[-NEGATION_WINDOW_WORDS:]
     return bool(_WORD_NEGATION_RE.search(" ".join(window)))
 
 
 def _hint_fires(pattern: re.Pattern[str], query: str) -> bool:
-    """Whether *pattern* matches *query* with a non-negated hit."""
-    match = pattern.search(query)
-    return match is not None and not _is_negated(match, query)
+    """Whether *pattern* matches *query* with at least one non-negated hit."""
+    return any(not _is_negated(match, query) for match in pattern.finditer(query))
 
 
 # Intent hints. These use word *stems* followed by ``\w*`` rather than
@@ -157,8 +161,8 @@ class RoutingDecision:
 
 
 def _COMPOUND_OPERATION_COUNT(query: str) -> int:
-    """Number of distinct reasoning operations the query asks for."""
-    return sum(1 for _, pattern in _OPERATION_HINTS if pattern.search(query))
+    """Number of distinct non-negated reasoning operations the query asks for."""
+    return sum(1 for _, pattern in _OPERATION_HINTS if _hint_fires(pattern, query))
 
 
 def complexity_score(query: str) -> float:
