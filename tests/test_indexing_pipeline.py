@@ -14,9 +14,12 @@ Also tests the FastAPI POST /index multipart endpoint smoke.
 
 from __future__ import annotations
 
+import gc
 import tempfile
 import time
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -78,6 +81,30 @@ def _get_sample_files(limit: int = 3) -> list[Path]:
     return candidates[:limit]
 
 
+def _cleanup_temp_dir(temp_directory: tempfile.TemporaryDirectory[str]) -> None:
+    """Release Chroma handles and retry transient Windows file locks on cleanup."""
+    ChromaVectorStore.reset_shared_cache()
+    gc.collect()
+    for attempt in range(20):
+        try:
+            temp_directory.cleanup()
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
+
+
+@contextmanager
+def _temp_chroma_dir() -> Iterator[str]:
+    """Yield a temporary directory path and ensure Windows-safe Chroma teardown."""
+    temp_directory = tempfile.TemporaryDirectory()
+    try:
+        yield temp_directory.name
+    finally:
+        _cleanup_temp_dir(temp_directory)
+
+
 class IndexingPipelineSmokeTests(unittest.TestCase):
     """Pipeline-stage unit + integration checks."""
 
@@ -90,14 +117,7 @@ class IndexingPipelineSmokeTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.store.close()
-        for attempt in range(20):
-            try:
-                self.temp_directory.cleanup()
-                break
-            except PermissionError:
-                if attempt == 19:
-                    raise
-                time.sleep(0.05)
+        _cleanup_temp_dir(self.temp_directory)
 
     def test_full_pipeline_ingest_to_persist(self) -> None:
         """Ingest 2-3 sample docs through the full pipeline and validate tree."""
@@ -288,7 +308,7 @@ class IndexingEndpointSmokeTests(unittest.TestCase):
         # Use a temp Chroma persist path for endpoint to avoid polluting .graft/chroma
         # Patch both possible import locations to use temp dir
         with (
-            tempfile.TemporaryDirectory() as tmpdir,
+            _temp_chroma_dir() as tmpdir,
             patch("api.routes.indexing.DEFAULT_PERSIST_PATH", Path(tmpdir)),
             patch(
                 "api.routes.indexing.ChromaVectorStore",
@@ -340,7 +360,7 @@ class IndexingEndpointSmokeTests(unittest.TestCase):
             self.skipTest("backend.app not importable")
         files_to_upload = self._pick_files_for_upload(2)
         with (
-            tempfile.TemporaryDirectory() as tmpdir,
+            _temp_chroma_dir() as tmpdir,
             patch("api.routes.indexing.DEFAULT_PERSIST_PATH", Path(tmpdir)),
             patch(
                 "api.routes.indexing.ChromaVectorStore",
@@ -407,17 +427,9 @@ class IndexingEndpointSmokeTests(unittest.TestCase):
             self.skipTest("api.main not importable")
         files_to_upload = self._pick_files_for_upload(1)
         filename, content, mime = files_to_upload[0]
-        # api.main resolves ChromaVectorStore through indexing.vector_store,
-        # so that is what has to be patched to redirect the store to tmpdir.
         with (
-            tempfile.TemporaryDirectory() as tmpdir,
+            _temp_chroma_dir() as tmpdir,
             patch("config.settings.chroma_path", Path(tmpdir)),
-            patch(
-                "indexing.vector_store.ChromaVectorStore",
-                lambda persist_path=tmpdir, collection_name="graft_tree_nodes": ChromaVectorStore(
-                    persist_path=tmpdir, collection_name=collection_name
-                ),
-            ),
         ):
             client = self._client_for_app(graft_app)
             resp = client.post(
