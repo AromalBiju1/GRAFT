@@ -90,7 +90,7 @@ def parse_bool(name: str, default: bool) -> bool:
 def parse_env_file_fallback(path: Path) -> dict[str, str]:
     """Parse a simple .env file when python-dotenv is unavailable."""
     values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue

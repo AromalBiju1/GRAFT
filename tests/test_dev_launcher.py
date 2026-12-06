@@ -168,3 +168,12 @@ def test_resolve_binary_finds_exe_suffix_on_windows(
     monkeypatch.setattr(dev, "ROOT", tmp_path)
 
     assert dev.resolve_binary("llama-server") == str(exe)
+
+
+def test_parse_env_fallback_strips_utf8_bom(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(b"\xef\xbb\xbfLLM_PROVIDER=groq\nAPI_PORT=8001\n")
+
+    values = dev.parse_env_file_fallback(env_file)
+
+    assert values == {"LLM_PROVIDER": "groq", "API_PORT": "8001"}
