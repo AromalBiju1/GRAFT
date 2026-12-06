@@ -53,7 +53,9 @@ jobs:
       - name: Lint
         # Runs even when tests fail, so a PR gets both signals at once.
         if: always()
-        run: ruff check .
+        run: |
+          ruff check .
+          ruff format --check .
 
       - name: Type check
         # Advisory for now: mypy is configured in pyproject.toml but the
