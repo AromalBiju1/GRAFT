@@ -57,7 +57,7 @@ async def upload(bg: BackgroundTasks, file: Annotated[UploadFile, File(...)]):
         dest.unlink(missing_ok=True)
         raise HTTPException(415, "File is empty or its content doesn't match its type")
 
-    FILES[fid] = {"id": fid, "name": Path(file.filename).name, "size": size,
+    FILES[fid] = {"id": fid, "name": Path(file.filename or "").name, "size": size,
                   "path": str(dest), "status": "uploaded", "error": None}
     bg.add_task(_process, fid)
     return FILES[fid]

@@ -18,6 +18,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -30,15 +31,17 @@ from indexing.tree_node import TreeNode
 from indexing.vector_store import ChromaVectorStore
 
 # Try both backend and graft API entrypoints
+backend_app: Any
 try:
     from backend.app.main import app as backend_app
 except Exception:
-    backend_app = None  # type: ignore
+    backend_app = None
 
+graft_app: Any
 try:
     from api.main import app as graft_app
 except Exception:
-    graft_app = None  # type: ignore
+    graft_app = None
 
 
 SAMPLE_DOCS_DIR = Path(__file__).parent / "data" / "sample_docs"
@@ -71,7 +74,7 @@ def _get_sample_files(limit: int = 3) -> list[Path]:
                 doc = Document()
                 doc.add_paragraph("Fallback sample document for smoke test.")
                 doc.add_paragraph("Second paragraph with enough words " * 30)
-                doc.save(fallback)
+                doc.save(str(fallback))
                 # copy to temp persistent location handled by caller
             except Exception:
                 pass
@@ -232,7 +235,7 @@ class IndexingPipelineSmokeTests(unittest.TestCase):
 
     def test_vector_store_shim(self) -> None:
         """vector_store shim should re-export ChromaVectorStore."""
-        from vector_store import ChromaVectorStore as ShimStore  # type: ignore
+        from vector_store import ChromaVectorStore as ShimStore
 
         self.assertIs(ShimStore, ChromaVectorStore)
 

@@ -1,0 +1,1 @@
+GRAFT is an adaptive RAG system that constructs hierarchical tree nodes.

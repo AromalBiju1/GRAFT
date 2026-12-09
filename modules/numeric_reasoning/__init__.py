@@ -449,9 +449,9 @@ def _context_around(text: str, start: int, end: int) -> str:
         left = newline_left + 1
 
     right = len(text)
-    boundary = _SENTENCE_BOUNDARY_RE.search(text, end)
-    if boundary:
-        right = boundary.end()
+    next_boundary = _SENTENCE_BOUNDARY_RE.search(text, end)
+    if next_boundary:
+        right = next_boundary.end()
     newline_right = text.find("\n", end)
     if 0 <= newline_right < right:
         right = newline_right
@@ -806,7 +806,7 @@ def _format_value(value: float | int, unit: str | None) -> str:
 def _build_payload(
     operation: str,
     selected: list[NumericMention],
-) -> tuple[dict[str, Any], str | None, bool, float | None]:
+) -> tuple[dict[str, Any], str | None, bool, float | list[float] | None]:
     """Return the public result payload plus unit/confidence helpers."""
     values = [mention.value for mention in selected]
     if operation == "extract":
@@ -862,10 +862,10 @@ def _evidence_for(
     for mention in selected:
         if mention.chunk_id in seen:
             continue
-        chunk = by_id.get(mention.chunk_id)
-        if chunk is None:
+        matched_chunk = by_id.get(mention.chunk_id)
+        if matched_chunk is None:
             continue
-        evidence.append(chunk)
+        evidence.append(matched_chunk)
         seen.add(mention.chunk_id)
         if len(evidence) >= MAX_EVIDENCE_CHUNKS:
             break

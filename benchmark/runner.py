@@ -64,7 +64,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 from benchmark import measure_latency, modules_fired_count, retrieval_precision_at_k
 from generation import synthesize
@@ -1049,7 +1049,10 @@ def main(
 class JudgeResult(int):
     """An integer judge score (0-3) carrying an optional one-line reason."""
 
-    def __new__(cls, score: int, reason: str = ""):
+    score: int
+    reason: str
+
+    def __new__(cls, score: int, reason: str = "") -> JudgeResult:
         obj = super().__new__(cls, int(score))
         obj.score = int(score)
         obj.reason = reason or ""
@@ -1074,6 +1077,13 @@ class JudgeResult(int):
 
     def __repr__(self) -> str:
         return f"JudgeResult({self.score}, {self.reason!r})"
+
+
+def _wrap_generate(fn: Callable[..., Any]) -> Callable[[str], str]:
+    def _gen(prompt: str) -> str:
+        return cast(str, fn(prompt))
+
+    return _gen
 
 
 def _resolve_llm_client(candidate: Any) -> Callable[[str], str] | None:
@@ -1111,15 +1121,11 @@ def _resolve_llm_client(candidate: Any) -> Callable[[str], str] | None:
         if generate is not None and callable(generate) and not isinstance(candidate, str):
             # Prefer generate when the object also happens to be callable for
             # other reasons (e.g. a class instance). Strings are never clients.
-            def _gen(prompt: str) -> str:
-                return generate(prompt)  # type: ignore[call-arg]
-            return _gen
-        return candidate  # type: ignore[return-value]
+            return _wrap_generate(generate)
+        return cast(Callable[[str], str], candidate)
     generate = getattr(candidate, "generate", None)
     if callable(generate):
-        def _gen(prompt: str) -> str:
-            return generate(prompt)  # type: ignore[call-arg]
-        return _gen
+        return _wrap_generate(generate)
     return None
 
 

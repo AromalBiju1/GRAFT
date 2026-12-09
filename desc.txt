@@ -1,221 +1,440 @@
-GRAFT — must-read file checklist
+GRAFT - current file and function checklist
 
 1) Start here
 - README.MD
-  Purpose: project overview, architecture, setup instructions, and the system concept.
-  Why read first: explains the entire project goal, components, and how they fit together.
+  Purpose: project overview, architecture, setup, local and hosted LLM options,
+  one-command dev stack, vector-store usage, and repository structure.
+  Why read first: the main entry point for understanding GRAFT end to end.
+
+- docs/architecture.md
+  Purpose: indexing and query pipeline overview, router rules, retrieval
+  semantics, specialist modules, and answer generation.
 
 - docs/interfaces.md
-  Purpose: defines the contract between indexing, router, retrieval, modules, generation, and evaluation.
-  Why read first: this is the interface map that keeps the project components working together.
+  Purpose: JSON/data contracts for indexing, TreeNode, ChromaDB, router,
+  retrieval, modules, generation, API responses, and benchmarking.
+
+- docs/setup.md
+  Purpose: environment setup and local operation instructions.
+
+- docs/evaluation.md
+  Purpose: benchmark methodology and evaluation behavior.
+
+- docs/scope.md
+  Purpose: locked MVP scope, exclusions, and project boundaries.
 
 - pyproject.toml
-  Purpose: project metadata, dependencies, scripts, and test/lint configuration.
-  Why read first: tells you the package structure, runtime requirements, and how the project is intended to run.
+  Purpose: package metadata, Python requirements, dependencies, console scripts,
+  pytest settings, Ruff/Mypy configuration, and build packages.
 
-2) Core runtime configuration and app entry points
+- CONTRIBUTING.md
+  Purpose: branch workflow, module ownership, tests, interface contracts,
+  integration checkpoints, benchmarking changes, and review rules.
+
+2) Root runtime and configuration
 - config.py
-  Purpose: central settings for LLM provider, embedding provider, Chroma database path, router thresholds, and API settings.
-  Why read: most runtime behavior is controlled here.
+  Purpose: typed Settings loaded from environment/.env.
+  Covers LLM providers and keys, llama.cpp/Ollama/Groq endpoints, embedding
+  provider/model, Chroma path, SQLite log path, CORS, startup warmup,
+  router thresholds, and benchmark judge provider/model settings.
 
 - embeddings.py
-  Purpose: unified embedding implementation with real model support and deterministic stub fallback.
-  Why read: ensures indexing and querying use matching vector dimensions.
+  Purpose: embedding abstraction.
+  Provides embed_text(), embed_texts(), embedding_dim(),
+  collection_name(), active_provider(), reset_model_cache(), and deterministic
+  SHA-256 stub fallback. Keeps query/index dimensions and Chroma collection
+  names aligned.
+
+- logging_config.py
+  Purpose: centralized application logging.
+  Provides resolve_level(), configure_logging(), get_logger(), and
+  logging_config_dict(). Configures GRAFT's console logging and suppresses
+  noisy third-party INFO/DEBUG output.
 
 - version.py
-  Purpose: package version.
-  Why read: quick reference for app versioning.
+  Purpose: exposes the GRAFT package version used by the API and package metadata.
 
+- requirements.txt
+  Purpose: pinned/runtime dependency list used to install the Python environment.
+
+- .env.example
+  Purpose: safe placeholder for LLM, embedding, API, model-server, and prompt
+  settings; copy it to .env for local configuration.
+
+3) API application
 - api/main.py
-  Purpose: main FastAPI app and orchestration layer.
-  Why read: the app-level flow lives here, including /health, /query, and /index.
+  Purpose: primary FastAPI application and canonical GRAFT entrypoint.
+  Defines /health, /query, and /index; configures CORS, startup warmup,
+  optional LLM clients, evidence conversion, multipart indexing, and logging.
+  Builds the app as api.main:app.
 
 - api/schemas.py
-  Purpose: request/response models for queries and health checks.
-  Why read: defines the external API contract.
+  Purpose: Pydantic API contracts.
+  Defines QueryRequest, EvidenceItem, QueryResponse, HealthResponse, and
+  ErrorResponse.
 
-3) Indexing and tree-building pipeline
+- api/query_runner.py
+  Purpose: shared execute_query() pipeline used by REST and chat endpoints.
+  Runs route -> embed -> retrieve -> specialist modules -> synthesize -> SQLite
+  log. Also owns the module registry and evidence conversion.
+
+- api/uploads.py
+  Purpose: Research Studio file-upload and streaming-chat API.
+  Routes: POST /api/files, GET /api/files/{fid}, POST /api/chat.
+  Stores upload status in memory, parses and indexes documents in background
+  tasks, filters query retrieval by selected document IDs, and streams
+  metadata/tokens/done/error events as SSE.
+
+- api/routes/indexing.py
+  Purpose: standalone /index router for one or more PDF/DOCX uploads.
+  Sanitizes and disambiguates document IDs, validates files, builds trees,
+  persists nodes, and returns document/chunk/tree-level statistics.
+
+- api/routes/analytics.py
+  Purpose: read-only query analytics routes.
+  Provides /analytics/queries, /analytics/summary, and /analytics/slow by
+  reading db/logger.py records.
+
+- api/__init__.py
+  Purpose: package marker for the API package.
+
+- backend/app/main.py
+  Purpose: minimal legacy FastAPI app with /health and the indexing router.
+  Use api.main:app for the full GRAFT query/chat system.
+
+- backend/api/uploads.py
+  Purpose: legacy/compatibility upload module; the active upload implementation
+  is api/uploads.py.
+
+4) Indexing and tree construction
 - indexing/pipeline.py
-  Purpose: end-to-end indexing orchestration from text to embedded tree nodes.
-  Why read: the canonical document-to-tree pipeline entry point.
+  Purpose: canonical text -> chunks -> embedded tree -> Chroma pipeline.
+  index_document() and persist_tree_nodes() orchestrate the rest of indexing;
+  main() provides the graft-index console/CLI entrypoint.
 
 - indexing/builder.py
-  Purpose: builds nodes and recursive summary layers from chunk text.
-  Why read: this is where RAPTOR-style tree construction happens.
-
-- indexing/tree_node.py
-  Purpose: data model for every document node in the tree.
-  Why read: defines the actual node structure and relationships.
-
-- indexing/summarizer.py
-  Purpose: recursive summarization engine that clusters child nodes and creates parent summary nodes.
-  Why read: this is the core of tree growth and abstraction.
+  Purpose: low-level tree construction.
+  Creates chunk embeddings, builds document/index node sets, deduplicates
+  nodes, and invokes the summarizer. Supports real embeddings and deterministic
+  offline stubs.
 
 - indexing/chunker.py
-  Purpose: chunk text into token-based segments with overlap.
-  Why read: governs how raw text gets broken down before indexing.
+  Purpose: token-based chunking using cl100k_base.
+  count_tokens(), chunk_text(), and boundary logic preserve paragraph/sentence
+  structure and configurable overlap.
 
 - indexing/ingest.py
-  Purpose: parse raw files into readable text.
-  Why read: necessary for PDFs/DOCX ingestion and preprocessing.
+  Purpose: document ingestion helpers.
+  ingest_document() and parse-document integration turn PDF/DOCX content into
+  chunk dictionaries for the indexing pipeline.
+
+- indexing/parser.py
+  Purpose: PDF/DOCX text extraction.
+  parse_document() validates filenames and extracts text with blank-page/
+  paragraph separation; DocumentParsingError represents unreadable/empty inputs.
+
+- indexing/summarizer.py
+  Purpose: recursive RAPTOR-style tree growth.
+  RecursiveSummarizer clusters nodes, summarizes layers, connects parent/child
+  links, collapses small final layers, and build_raptor_tree() creates the
+  complete hierarchy.
+
+- indexing/prompts.py
+  Purpose: formatting for summarization LLM prompts.
+
+- indexing/config.py
+  Purpose: named indexing tunables: chunk size/overlap, minimum cluster size,
+  clustering method/random state, maximum depth, collapse threshold, summary
+  size, stub summary length, document suffixes, and ID limits.
+
+- indexing/tree_node.py
+  Purpose: TreeNode dataclass for a strict single-parent hierarchical node.
+  Provides level, text, embedding, parent/children, metadata, is_leaf, and
+  to_dict().
 
 - indexing/store.py
-  Purpose: persists TreeNode objects into the vector store.
-  Why read: storage interface for index writes.
+  Purpose: adapter that validates and persists TreeNode objects into
+  ChromaVectorStore in one batch.
 
 - indexing/vector_store/chroma_store.py
-  Purpose: ChromaDB wrapper storing precomputed node embeddings.
-  Why read: underlying vector store implementation used by retrieval and indexing.
+  Purpose: indexing-side Chroma adapter/re-export target for persistent storage.
 
+- indexing/vector_store/__init__.py
+  Purpose: exposes ChromaVectorStore and constants for indexing consumers.
+
+5) Vector store and tree compatibility packages
 - vector_store/__init__.py
-  Purpose: compatibility re-export for vector store access.
-  Why read: simple but important import surface used by the project.
+  Purpose: public re-export for ChromaVectorStore and default constants.
 
-4) Router, retrieval, and gating logic
+- indexing/vector_store/chroma_store.py
+  Purpose: canonical ChromaVectorStore implementation.
+  Supports persistent storage, process-wide shared handles, upsert/insert_many,
+  metadata filters, cosine search, result scoring, validation, and cache reset.
+
+- tree_store/__init__.py
+  Purpose: compatibility re-export of indexing.tree_node.TreeNode.
+
+6) Router and retrieval
 - router/__init__.py
-  Purpose: query complexity classifier and module activation logic.
-  Why read: this is the intelligent gate deciding how deep to retrieve and which modules to trigger.
+  Purpose: deterministic query complexity router.
+  complexity_score(), classify(), route(), and RoutingDecision evaluate length,
+  clauses, operations, numeric intent, multi-hop intent, and contradiction intent.
+  Maps simple/moderate/complex to depths and activated modules.
 
 - retrieval/__init__.py
-  Purpose: retrieves relevant tree nodes based on vector similarity and depth limits.
-  Why read: defines how the query finds context in the tree.
+  Purpose: depth-aware ANN retrieval over the hierarchical tree.
+  retrieve() combines Chroma hits across levels at or above the selected depth,
+  clamps depth, applies document filters, and orders results by similarity.
 
-5) Specialist modules
+7) Specialist reasoning modules
 - modules/base.py
-  Purpose: shared ModuleResult contract and BaseModule interface.
-  Why read: every module must conform to this contract.
+  Purpose: shared BaseModule and ModuleResult contracts.
 
 - modules/fact_lookup/__init__.py
-  Purpose: direct fact-answering logic over retrieved context.
-  Why read: baseline module for simple factual lookup.
+  Purpose: direct factual answer extraction.
+  Ranks passages, extracts/restricts answer text, and provides evidence.
 
 - modules/multi_hop/__init__.py
-  Purpose: combines evidence across multiple passages for comparative or chained reasoning.
-  Why read: handles questions requiring cross-passage synthesis.
+  Purpose: cross-passage/document synthesis for comparison and chained reasoning.
 
 - modules/numeric_reasoning/__init__.py
-  Purpose: extracts numbers and supports simple arithmetic operations like sum, average, and difference.
-  Why read: necessary for table/quantity-heavy queries.
+  Purpose: table and quantity reasoning.
+  Extracts numeric mentions, table groups, labels, units, query terms, then
+  computes sum, average, difference, count, and related requested values.
 
 - modules/contradiction_detection/__init__.py
-  Purpose: detects conflicts or contradictory claims across retrieved passages.
-  Why read: special reasoning module for source disagreement detection.
+  Purpose: contradiction/conflict detection.
+  Uses a transformer NLI client when available, with normalized labels and
+  keyword/negation fallback behavior. Raises/logs unavailable NLI explicitly.
 
-6) Generation and answer synthesis
+- modules/__init__.py
+  Purpose: package marker.
+
+8) Generation and flat baseline
 - generation/__init__.py
-  Purpose: combines context and module outputs into the final answer.
-  Why read: defines how the answer string is produced and how evidence is prepared.
+  Purpose: prompt construction and final answer synthesis.
+  build_prompt(), create_llm_client(), synthesize(), passage selection, module
+  compaction, and provider-specific HTTP clients for Gemini/OpenAI/Groq,
+  Ollama, llama.cpp, and fallback deterministic answers.
 
-7) Comparison and benchmarking systems
 - baseline/__init__.py
-  Purpose: flat RAG baseline for comparison against the gated system.
-  Why read: shows the non-gated control system used for benchmarking.
+  Purpose: flat-RAG comparison system.
+  run_baseline() provides a non-gated retrieve/synthesize control for
+  benchmarking.
 
+9) Benchmarking and evaluation
 - benchmark/runner.py
-  Purpose: benchmark harness, dataset loader, metric definitions, and result generation.
-  Why read: explains how the project measures performance and fairness between systems.
+  Purpose: main benchmark implementation.
+  Loads versioned datasets, runs GRAFT and baseline, computes exact/normalized
+  metrics, latency, modules-fired counts, retrieval precision, ablations,
+  and optional LLM-judge scoring. Provides formatted summaries and CLI entry.
 
 - benchmark/datasets.py
-  Purpose: dataset utilities used by benchmark evaluation.
-  Why read: helps understand how evaluation data is prepared and scored.
+  Purpose: seed benchmark questions and relevant-document labels.
+  Defines SEED_QUESTIONS used for reproducible smoke/evaluation work.
 
+- benchmark/evaluation.py
+  Purpose: compatibility re-export surface for runner-based answer/judge metrics.
+
+- benchmark/prompts.py
+  Purpose: judge, grading, and evaluation prompt definitions.
+
+- benchmark/__init__.py
+  Purpose: metric helpers for latency, modules-fired count, and retrieval
+  precision@k.
+
+10) Storage, logging, and analytics
 - db/logger.py
-  Purpose: SQLite logging of queries, modules fired, latency, and benchmark labels.
-  Why read: supports evaluation and operational tracking.
+  Purpose: SQLite query logging.
+  init_db(), get_connection(), log_query(), update_accuracy(), and get_logs()
+  store query text, system, latency, modules fired, retrieval depth, timestamp,
+  and benchmark accuracy flags.
 
-8) Frontend UI
+- db/graft_logs.db
+  Purpose: default SQLite database file, if initialized.
+
+11) Developer launcher and scripts
+- scripts/dev.py
+  Purpose: cross-platform one-command GRAFT launcher.
+  Loads .env, chooses/reuses ports, starts local llama.cpp or Ollama as needed,
+  starts FastAPI, starts Vite, and performs readiness checks/cleanup.
+
+- scripts/index_sample_corpus.py
+  Purpose: CLI indexing helper for the sample data corpus.
+
+- scripts/regenerate_benchmark_chunk_ids.py
+  Purpose: benchmark migration utility that rebuilds deterministic chunk IDs.
+
+- scripts/dev.sh / scripts/dev.ps1 / scripts/dev.bat
+  Purpose: platform wrappers for scripts/dev.py.
+
+- models/.gitkeep
+  Purpose: placeholder for local .gguf model files.
+
+12) Frontend Research Studio
+- frontend/src/main.jsx
+  Purpose: React/Vite application bootstrap.
+
 - frontend/src/App.jsx
-  Purpose: top-level React page wiring everything together.
-  Why read: reveals how the frontend displays answers and evidence.
+  Purpose: top-level Research Studio state and orchestration.
+  Maintains sessions, active conversation, files, scope, inspector state,
+  upload progress, streaming query state, evidence, routing, and module results.
+
+- frontend/src/api.js
+  Purpose: browser API client.
+  Validates PDF/DOCX/TXT uploads, uploads files, polls processing status,
+  streams /api/chat over SSE, and formats file sizes.
 
 - frontend/src/query.js
-  Purpose: API client used by the frontend to submit user queries.
-  Why read: minimal but important for understanding frontend-backend integration.
+  Purpose: compatibility/query helpers for the frontend.
 
-- frontend/src/QueryForm.jsx
-  Purpose: user input form.
-  Why read: how the user enters a query.
+- frontend/src/components/Sidebar.jsx
+  Purpose: session and dossier navigation.
+
+- frontend/src/components/Feed.jsx
+  Purpose: chat/research message feed.
+
+- frontend/src/components/InputBar.jsx
+  Purpose: prompt input and send controls.
+
+- frontend/src/components/AttachmentTray.jsx
+  Purpose: attached-file queue, progress, ready/error display.
+
+- frontend/src/components/ResearchCard.jsx
+  Purpose: assistant result card with routing summary and actions.
+
+- frontend/src/components/ResearchInspector.jsx
+  Purpose: evidence/modules/citations inspector for the active result.
 
 - frontend/src/AnswerPanel.jsx
-  Purpose: renders the final answer.
-  Why read: main answer display component.
+  Purpose: final answer rendering.
 
 - frontend/src/EvidenceList.jsx
-  Purpose: displays supporting passages and metadata.
-  Why read: essential for inspecting the evidence behind an answer.
+  Purpose: supporting evidence cards with source metadata.
 
 - frontend/src/RoutingBadges.jsx
-  Purpose: displays routing/classification detail.
-  Why read: shows the gated decision made by the router.
+  Purpose: complexity, confidence, depth, and activated-module badges.
 
-9) Tests
+- frontend/src/QueryForm.jsx
+  Purpose: standalone query form behavior.
+
+- frontend/src/utils/research.js
+  Purpose: report/export utilities.
+  Provides cleanKey(), BibTeX/APA formatting, and Markdown report export.
+
+- frontend/tests/query.test.js
+  Purpose: frontend query/helper tests.
+
+- frontend/package.json
+  Purpose: React/Vite scripts and frontend dependencies.
+
+- frontend/vite.config.js
+  Purpose: Vite dev-server configuration and API proxy.
+
+13) Tests
 - tests/test_router.py
-  Purpose: tests query complexity classification and module activation.
-  Why read: key validation for the gating logic.
+  Purpose: complexity classification, thresholds, confidence, and route activation.
 
 - tests/test_retrieval.py
-  Purpose: tests the retrieval behavior and depth semantics.
-  Why read: confirms the retrieval contract.
+  Purpose: depth-capped retrieval and filter behavior.
 
-- tests/test_indexing.py
-  Purpose: tests indexing pipeline and tree structure creation.
-  Why read: validates the core document-to-tree pipeline.
+- tests/test_indexing.py / test_tree_node.py / test_summarizer.py
+  Purpose: TreeNode structure, chunk/build behavior, clustering, and summarization.
 
-- tests/test_indexing_pipeline.py
-  Purpose: pipeline-level indexing tests.
-  Why read: higher-level overview of indexing behavior.
+- tests/test_indexing_pipeline.py / test_batch_indexing.py
+  Purpose: end-to-end and batched indexing behavior.
 
-- tests/test_chroma_store.py
-  Purpose: tests vector-store behavior and metadata storage.
-  Why read: ensures the database layer works correctly.
+- tests/test_chroma_store.py / test_tree_persistence.py
+  Purpose: Chroma insert/query/upsert, metadata, batches, and TreeNode persistence.
+
+- tests/test_parser.py
+  Purpose: PDF/DOCX/text parsing and parse failures.
+
+- tests/test_embeddings.py
+  Purpose: real/stub embedding selection, dimensions, collection names, and fallback.
 
 - tests/test_generation.py
-  Purpose: tests synthesis and answer generation.
-  Why read: ensures the final answer output behavior.
+  Purpose: prompts, LLM/fallback synthesis, and evidence selection.
 
-- tests/test_query_endpoint.py
-  Purpose: endpoint-level tests for /query.
-  Why read: validates full request flow.
+- tests/test_query_endpoint.py / test_chat_endpoint.py
+  Purpose: REST query and SSE chat request behavior.
+
+- tests/test_upload.py
+  Purpose: upload validation, content checks, background indexing, and status polling.
+
+- tests/test_analytics.py
+  Purpose: analytics query/summary/slow endpoints.
+
+- tests/test_baseline.py
+  Purpose: flat-RAG baseline behavior.
+
+- tests/test_benchmark_dataset.py / test_benchmark_runner.py
+  Purpose: benchmark dataset structure, metrics, GRAFT/baseline runs, and judge output.
+
+- tests/test_modules/
+  Purpose: focused tests for fact lookup, multi-hop, numeric reasoning, and
+  contradiction/NLI behavior.
 
 - tests/test_integration.py
-  Purpose: end-to-end integration checks.
-  Why read: best single place to understand the intended full-system behavior.
+  Purpose: end-to-end system integration across route/retrieve/modules/generation.
 
-- tests/test_modules/test_fact_lookup.py
-- tests/test_modules/test_multi_hop.py
-- tests/test_modules/test_numeric_reasoning.py
-- tests/test_modules/test_contradiction_detection.py
-  Purpose: validate each specialist module.
-  Why read: shows exact expected behavior for the reasoning modules.
+- tests/test_health.py / test_cors.py
+  Purpose: API liveness, embedder metadata, and CORS behavior.
 
-10) Best file-reading order for new contributors
-1. README.MD
-2. docs/interfaces.md
-3. config.py
-4. api/main.py
-5. router/__init__.py
-6. retrieval/__init__.py
-7. indexing/pipeline.py
-8. indexing/builder.py
-9. indexing/summarizer.py
-10. modules/base.py
-11. modules/*
-12. generation/__init__.py
-13. baseline/__init__.py
-14. benchmark/runner.py
-15. frontend/src/App.jsx
-16. tests/test_integration.py
+- tests/test_logging_config.py
+  Purpose: log-level resolution and idempotent logging configuration.
 
-11) Project summary in one line
-GRAFT is a gated retrieval-augmented generation system that turns documents into a hierarchical RAPTOR-style tree, routes each query by complexity, retrieves only the needed depth, activates only necessary specialist reasoning modules, and compares itself against a flat baseline.
+- tests/test_dev_launcher.py
+  Purpose: environment parsing, process orchestration, port/model checks, and
+  local/hosted launcher behavior.
 
-12) If you are changing code, prioritize these files first
-- router/__init__.py
-- retrieval/__init__.py
-- indexing/builder.py
-- indexing/summarizer.py
-- generation/__init__.py
-- api/main.py
-- modules/*
+14) Documentation library
+- Library/README.md
+  Purpose: documentation-library index.
 
-These files define the behavior that most directly impacts correctness, performance, and the project’s main pipeline.
+- Library/01-getting-started.md
+  Purpose: setup and first-run walkthrough.
+
+- Library/02-architecture-and-data-flow.md
+  Purpose: detailed architecture and data flow.
+
+- Library/03-backend-reference.md
+  Purpose: backend implementation reference.
+
+- Library/04-api-reference.md
+  Purpose: HTTP endpoint reference.
+
+- Library/05-frontend-guide.md
+  Purpose: frontend structure and UI behavior.
+
+- Library/06-frontend-backend-integration.md
+  Purpose: browser/API integration details.
+
+- Library/07-testing-and-ci.md
+  Purpose: test and CI guidance.
+
+- Library/08-troubleshooting.md
+  Purpose: common setup/runtime troubleshooting.
+
+- Library/09-glossary.md
+  Purpose: project terminology.
+
+- docs/adr/
+  Purpose: architecture decision records for tree design, fixed router thresholds,
+  package structure, and collection strategy.
+
+- docs/references.md
+  Purpose: source and research references.
+
+- docs/superpowers/
+  Purpose: frontend/Chroma integration plans and design specifications.
+
+15) CI and repository automation
+- .github/workflows/ci.yml
+  Purpose: continuous integration commands and test matrix.
+
+- .github/PULL_REQUEST_TEMPLATE.md
+  Purpose: required PR description, interface-change, testing, and benchmark impact fields.
+
+- .github/copilot-instructions.md
+  Purpose: repository-specific review and code-quality instructions.

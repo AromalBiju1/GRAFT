@@ -204,7 +204,7 @@ def test_tls_paraphrases_keep_mandatory_and_removed_in_their_respective_versions
     assert re.search(r"different protocol versions|protocol-version change", answer)
 
 
-def test_benchmark_dataset_chunk_ids_exist():
+def test_benchmark_dataset_chunk_ids_exist() -> None:
     """Every labelled chunk ID must resolve to a persisted leaf in Chroma."""
     import chromadb
 

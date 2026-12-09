@@ -31,7 +31,7 @@ def sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
-def safe_name(name: str) -> str:
+def safe_name(name: str | None) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", Path(name or "file").name)[:100]
 
 

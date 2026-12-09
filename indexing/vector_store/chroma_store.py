@@ -63,10 +63,11 @@ class ChromaVectorStore:
         record_id, document, vector, record_metadata = self._prepare_record(
             chunk_id, document_id, text, embedding, metadata
         )
+        embeddings: list[Sequence[float] | Sequence[int]] = [vector]
         self._collection.upsert(
             ids=[record_id],
             documents=[document],
-            embeddings=[vector],
+            embeddings=embeddings,
             metadatas=[record_metadata],
         )
 
@@ -94,10 +95,11 @@ class ChromaVectorStore:
         ]
         if not prepared:
             return
+        embeddings: list[Sequence[float] | Sequence[int]] = [p[2] for p in prepared]
         self._collection.upsert(
             ids=[p[0] for p in prepared],
             documents=[p[1] for p in prepared],
-            embeddings=[p[2] for p in prepared],
+            embeddings=embeddings,
             metadatas=[p[3] for p in prepared],
         )
 
@@ -172,7 +174,9 @@ class ChromaVectorStore:
             return
         self._closed = True
         del self._collection
-        self._client.close()
+        close_fn = getattr(self._client, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     @classmethod
     def shared(
