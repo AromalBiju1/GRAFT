@@ -1,6 +1,8 @@
 """Focused integration tests for the ChromaDB vector-store wrapper."""
 
+import gc
 import tempfile
+import time
 import unittest
 
 from vector_store import ChromaVectorStore
@@ -13,7 +15,16 @@ class ChromaVectorStoreTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.store.close()
-        self.temp_directory.cleanup()
+        gc.collect()
+        # Chroma may release SQLite/HNSW handles asynchronously on Windows.
+        for attempt in range(20):
+            try:
+                self.temp_directory.cleanup()
+                break
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.05)
 
     def test_insert_and_query_returns_expected_node_and_metadata(self) -> None:
         self.store.insert(
@@ -58,9 +69,7 @@ class ChromaVectorStoreTests(unittest.TestCase):
             {"node_id": "node_summary", "level": 1},
         )
 
-        results = self.store.query(
-            [1.0, 0.0, 0.0], n_results=5, filters={"level": 1}
-        )
+        results = self.store.query([1.0, 0.0, 0.0], n_results=5, filters={"level": 1})
 
         self.assertEqual([result["chunk_id"] for result in results], ["chunk_summary"])
         self.assertTrue(all(result["metadata"]["level"] == 1 for result in results))

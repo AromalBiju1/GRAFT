@@ -25,9 +25,7 @@ MAX_COMPACT_MODULE_CHARS = 500
 #: echoing "Insufficient evidence" back even when the context contained the
 #: answer; without that phrase they answer from context and still decline when
 #: the context is unrelated.
-GROUNDING_INSTRUCTION = (
-    "Answer using only the provided context. Do not use outside knowledge."
-)
+GROUNDING_INSTRUCTION = "Answer using only the provided context. Do not use outside knowledge."
 
 #: Providers served by an OpenAI-compatible /chat/completions endpoint.
 #: Maps provider name to (base URL setting, model setting, API-key setting).
@@ -148,9 +146,7 @@ def build_prompt(
         return prompt
 
     no_modules = "[]"
-    prompt = _render_prompt(
-        query, _select_passages(query, context, no_modules, budget), no_modules
-    )
+    prompt = _render_prompt(query, _select_passages(query, context, no_modules, budget), no_modules)
     if len(prompt) <= budget:
         return prompt
 
@@ -324,9 +320,7 @@ def synthesize(
             raise TypeError("llm_client must be callable or expose .generate(prompt)")
         from config import settings
 
-        prompt = build_prompt(
-            query, context, normalised, max_chars=settings.llm_max_prompt_chars
-        )
+        prompt = build_prompt(query, context, normalised, max_chars=settings.llm_max_prompt_chars)
         try:
             llm_answer = generate(prompt)
         except Exception:

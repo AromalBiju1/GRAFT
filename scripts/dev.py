@@ -90,7 +90,7 @@ def parse_bool(name: str, default: bool) -> bool:
 def parse_env_file_fallback(path: Path) -> dict[str, str]:
     """Parse a simple .env file when python-dotenv is unavailable."""
     values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -147,9 +147,7 @@ def find_python() -> str:
 
     virtual_env = os.environ.get("VIRTUAL_ENV")
     if virtual_env:
-        candidate = Path(virtual_env) / (
-            "Scripts/python.exe" if IS_WINDOWS else "bin/python"
-        )
+        candidate = Path(virtual_env) / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
         if candidate.is_file():
             return str(candidate)
 
@@ -247,7 +245,10 @@ def graft_ready_on(host: str, port: int) -> bool:
 
 
 def frontend_ready(port: int) -> bool:
-    for host in ("127.0.0.1", "[::1]", "localhost"):
+    for host in ("127.0.0.1", "localhost", "[::1]"):
+        probe_host = "localhost" if host == "localhost" else host.strip("[]")
+        if not port_open(probe_host, port, timeout=0.25):
+            continue
         try:
             with urllib.request.urlopen(f"http://{host}:{port}/", timeout=1.5) as response:
                 page = response.read(8192).decode("utf-8", "ignore")
@@ -260,6 +261,9 @@ def frontend_ready(port: int) -> bool:
 
 def frontend_proxied(port: int) -> bool:
     for host in ("127.0.0.1", "localhost", "[::1]"):
+        probe_host = "localhost" if host == "localhost" else host.strip("[]")
+        if not port_open(probe_host, port, timeout=0.25):
+            continue
         data = http_json(f"http://{host}:{port}/health", timeout=2.0)
         if is_graft_health(data):
             return True
@@ -382,6 +386,10 @@ def resolve_binary(value: str) -> str:
         path = ROOT / path
     if path.is_file():
         return str(path)
+    if IS_WINDOWS and not path.suffix:
+        exe_path = path.with_suffix(".exe")
+        if exe_path.is_file():
+            return str(exe_path)
     found = shutil.which(value)
     if found:
         return found
@@ -501,16 +509,9 @@ def check_ollama_model(ollama: str | None, config: Config) -> None:
         return
     if result.returncode != 0:
         return
-    installed = {
-        line.split()[0]
-        for line in result.stdout.splitlines()[1:]
-        if line.split()
-    }
+    installed = {line.split()[0] for line in result.stdout.splitlines()[1:] if line.split()}
     if config.ollama_model not in installed:
-        warn(
-            f"model {config.ollama_model} is not pulled; "
-            f"run: ollama pull {config.ollama_model}"
-        )
+        warn(f"model {config.ollama_model} is not pulled; run: ollama pull {config.ollama_model}")
 
 
 def start_llamacpp(config: Config) -> None:
@@ -594,10 +595,7 @@ def start_api(config: Config, python_exe: str) -> None:
         warn("restart the API separately to pick up LLM_ENABLED/LLM_PROVIDER changes")
         return
     if port_open(connect_host(config.api_host), config.api_port):
-        die(
-            f"port {config.api_port} is occupied by a service that is not GRAFT "
-            "(no /health)"
-        )
+        die(f"port {config.api_port} is occupied by a service that is not GRAFT (no /health)")
 
     info(f"starting API at {http_base(config.api_host, config.api_port)}")
     cmd = [
@@ -727,10 +725,7 @@ def main() -> int:
             elif config.llm_provider in {"groq", "gemini", "openai"}:
                 check_hosted_key(config)
             elif config.llm_provider == "local":
-                warn(
-                    "LLM_PROVIDER=local needs an injected callable; "
-                    "no local server was started"
-                )
+                warn("LLM_PROVIDER=local needs an injected callable; no local server was started")
             else:
                 die(f"unknown LLM_PROVIDER: {config.llm_provider}")
         else:

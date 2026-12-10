@@ -140,3 +140,7 @@ def main() -> None:  # pragma: no cover
     print(f"  leaves: {leaf_count}  root: {roots[0].node_id if roots else 'none'}")
     for n in nodes[:5]:
         print(f"  L{n.level} {n.node_id}: {n.text[:80]!r}")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

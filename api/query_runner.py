@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+import generation
 from config import settings
 from db.logger import init_db, log_query
 from embeddings import embed_text
@@ -40,16 +41,20 @@ def to_evidence_dicts(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
         meta = ev.get("metadata") or {}
         doc_id = meta.get("document_id") or ev.get("document_id")
         source = meta.get("source") or ev.get("source") or doc_id
-        items.append({
-            "source": source,
-            "page": meta.get("page") or ev.get("page"),
-            "chunk_id": ev.get("chunk_id") or meta.get("chunk_id"),
-            "node_id": meta.get("node_id") or ev.get("node_id"),
-            "level": meta.get("level") if isinstance(meta.get("level"), int) else ev.get("level"),
-            "score": ev.get("score"),
-            "text": (ev.get("text") or "")[:600] if ev.get("text") else None,
-            "document_id": doc_id,
-        })
+        items.append(
+            {
+                "source": source,
+                "page": meta.get("page") or ev.get("page"),
+                "chunk_id": ev.get("chunk_id") or meta.get("chunk_id"),
+                "node_id": meta.get("node_id") or ev.get("node_id"),
+                "level": meta.get("level")
+                if isinstance(meta.get("level"), int)
+                else ev.get("level"),
+                "score": ev.get("score"),
+                "text": (ev.get("text") or "")[:600] if ev.get("text") else None,
+                "document_id": doc_id,
+            }
+        )
     return items
 
 
@@ -79,6 +84,8 @@ def execute_query(
             retrieval_depth=decision.retrieval_depth,
             filters=filters,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"retrieval failed: {exc}") from exc
 
@@ -90,6 +97,8 @@ def execute_query(
             continue
         try:
             module_results.append(mod(req_id, query_text, retrieved))
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"module {name} failed: {exc}") from exc
 
@@ -97,7 +106,6 @@ def execute_query(
     try:
         active_llm = llm_client
         if active_llm is None and getattr(settings, "llm_enabled", False):
-            import generation
             try:
                 active_llm = generation.create_llm_client()
             except Exception as exc:
@@ -108,6 +116,8 @@ def execute_query(
                 )
                 active_llm = None
         final = synthesize(req_id, query_text, retrieved, module_results, llm_client=active_llm)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"generation failed: {exc}") from exc
 
@@ -130,8 +140,7 @@ def execute_query(
 
     evidence_raw = final.get("evidence") or retrieved
     module_results_dicts = [
-        m.to_dict() if hasattr(m, "to_dict") else dict(m)
-        for m in module_results
+        m.to_dict() if hasattr(m, "to_dict") else dict(m) for m in module_results
     ]
     return {
         "request_id": req_id,

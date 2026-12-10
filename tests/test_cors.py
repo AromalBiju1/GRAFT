@@ -71,12 +71,8 @@ class TestCorsOriginParsing:
         assert origins == ["http://localhost:5173"]
         assert creds is True
 
-    def test_comma_separated_origins_are_trimmed(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(
-            config.settings, "cors_origins", "http://a.dev, http://b.dev , c.dev"
-        )
+    def test_comma_separated_origins_are_trimmed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(config.settings, "cors_origins", "http://a.dev, http://b.dev , c.dev")
         origins, creds = api_main._cors_config()
         assert origins == ["http://a.dev", "http://b.dev", "c.dev"]
         assert creds is True
@@ -107,9 +103,7 @@ class TestCorsHeadersBrowserContract:
         assert "access-control-allow-credentials" not in response.headers
 
     def test_explicit_origin_is_echoed_for_allowed_origin(self) -> None:
-        client = TestClient(
-            _build_app(["http://allowed.dev"], allow_credentials=True)
-        )
+        client = TestClient(_build_app(["http://allowed.dev"], allow_credentials=True))
         response = client.options(
             "/ping",
             headers={
@@ -122,9 +116,7 @@ class TestCorsHeadersBrowserContract:
         assert response.headers["access-control-allow-credentials"] == "true"
 
     def test_unlisted_origin_is_dropped_by_middleware(self) -> None:
-        client = TestClient(
-            _build_app(["http://allowed.dev"], allow_credentials=True)
-        )
+        client = TestClient(_build_app(["http://allowed.dev"], allow_credentials=True))
         response = client.get("/ping", headers={"Origin": "http://stranger.dev"})
         assert "access-control-allow-origin" not in response.headers
 

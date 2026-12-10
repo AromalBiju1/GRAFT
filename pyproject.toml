@@ -99,6 +99,17 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+include = ["*.py", "*.pyi", "**/pyproject.toml"]
+extend-exclude = [
+  "graphify-out",
+  ".graft",
+  "data",
+  "frontend/dist",
+  "frontend/node_modules",
+]
+
+[tool.ruff.format]
+line-ending = "lf"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM"]

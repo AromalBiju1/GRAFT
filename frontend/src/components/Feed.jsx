@@ -1,13 +1,21 @@
 import { useEffect, useRef } from "react";
-import ResearchCard from "./ResearchCard";
+import MessageItem from "./MessageItem";
+
+const STARTERS = [
+  "Compare ConvS2S and Transformer sequence-to-sequence models",
+  "Are there conflicts between TLS 1.2 and TLS 1.3 cipher suites?",
+  "What BLEU score did the Transformer big model achieve?",
+];
 
 export default function Feed({
   messages,
   busy,
-  selectedCardId,
-  onFocusCard,
+  health,
+  selectedMessageId,
+  onFocusMessage,
   onSelectCitation,
   onOpenInspector,
+  onSelectStarter,
 }) {
   const end = useRef(null);
   const box = useRef(null);
@@ -19,60 +27,73 @@ export default function Feed({
     }
   }, [messages, busy]);
 
-  // Find the query corresponding to each assistant turn
   const getQueryForMessage = (idx) => {
     for (let i = idx - 1; i >= 0; i--) {
-      if (messages[i]?.role === "user") {
-        return messages[i].text;
-      }
+      if (messages[i]?.role === "user") return messages[i].text;
     }
-    return "Research Query";
+    return "";
   };
+
+  if (!messages.length) {
+    return (
+      <div className="feed-empty">
+        <div className="empty-hero">
+          <div className="empty-mark" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6">
+              <circle cx="12" cy="5" r="2.2" />
+              <circle cx="6" cy="18" r="2.2" />
+              <circle cx="18" cy="18" r="2.2" />
+              <line x1="11" y1="7" x2="7" y2="16" />
+              <line x1="13" y1="7" x2="17" y2="16" />
+            </svg>
+          </div>
+          <h2>What would you like to explore?</h2>
+          <p>Adaptive hierarchical retrieval across indexed documents or your own uploads.</p>
+          {health && (
+            <div className="status-pill">
+              <span className="status-dot" />
+              <span>
+                {health.llm_in_use && health.llm_provider
+                  ? `${health.llm_provider} connected`
+                  : "Deterministic mode"}
+              </span>
+            </div>
+          )}
+          <div className="starter-list">
+            {STARTERS.map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                className="starter-chip"
+                onClick={() => onSelectStarter?.(prompt)}
+              >
+                <span className="starter-arrow" aria-hidden="true">→</span>
+                <span>{prompt}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="feed" ref={box} role="log" aria-live="polite">
-      {messages.map((m, idx) => {
-        if (m.role === "user") {
-          return (
-            <div key={m.id} className="user-query-container">
-              <div className="query-meta-header">
-                <span className="query-avatar">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <circle cx="12" cy="12" r="4"></circle>
-                    <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"></path>
-                  </svg>
-                  Researcher Query
-                </span>
-                {m.files?.length > 0 && (
-                  <div className="query-attached-files">
-                    {m.files.map((name) => (
-                      <span key={name} className="attached-file-pill">
-                        📄 {name}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-              <div className="query-content">{m.text}</div>
-            </div>
-          );
-        }
-
-        // Assistant turn -> Full structured Research Card
-        return (
-          <ResearchCard
+      <div className="feed-column">
+        {messages.map((m, idx) => (
+          <MessageItem
             key={m.id}
             message={m}
             queryText={getQueryForMessage(idx)}
             busy={busy && idx === messages.length - 1}
-            isSelected={selectedCardId === m.id}
-            onFocusCard={onFocusCard}
+            isSelected={selectedMessageId === m.id}
+            onFocusMessage={onFocusMessage}
             onSelectCitation={onSelectCitation}
             onOpenInspector={onOpenInspector}
           />
-        );
-      })}
-      <div ref={end} />
+        ))}
+        <div ref={end} />
+      </div>
     </div>
   );
 }

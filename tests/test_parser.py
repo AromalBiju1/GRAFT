@@ -45,8 +45,9 @@ class ParseDocumentTests(unittest.TestCase):
             parse_document("does-not-exist.pdf")
 
     def test_unsupported_extension_raises_value_error(self) -> None:
-        with tempfile.NamedTemporaryFile(suffix=".txt") as file, self.assertRaisesRegex(
-            ValueError, "Unsupported document type"
+        with (
+            tempfile.NamedTemporaryFile(suffix=".txt") as file,
+            self.assertRaisesRegex(ValueError, "Unsupported document type"),
         ):
             parse_document(file.name)
 

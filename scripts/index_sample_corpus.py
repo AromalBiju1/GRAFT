@@ -4,6 +4,7 @@
 The benchmark assumes these documents have been indexed with their PDF/DOCX
 stem as the document_id (the IDs the chunker hashes into chunk IDs).
 """
+
 from __future__ import annotations
 
 import sys
