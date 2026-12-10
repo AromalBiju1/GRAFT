@@ -141,7 +141,7 @@ class TestNoInvalidCombination:
         middleware = next(
             m
             for m in api_main.app.user_middleware
-            if m.cls is CORSMiddleware or m.cls.__name__ == "CORSMiddleware"
+            if m.cls is CORSMiddleware or getattr(m.cls, "__name__", None) == "CORSMiddleware"
         )
         assert middleware.kwargs["allow_origins"] == api_main._cors_allowed_origins
         assert middleware.kwargs["allow_credentials"] == api_main._cors_allow_credentials

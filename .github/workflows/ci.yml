@@ -24,7 +24,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
-          pip install 'pytest>=8.0' 'pytest-asyncio>=0.23' ruff mypy
+          pip install 'pytest>=8.0' 'pytest-asyncio>=0.23' 'pytest-cov>=5.0' ruff mypy
 
       - name: Report which embedder is in use
         # If this says "stub", the real model did not load and the integration
@@ -48,7 +48,15 @@ jobs:
       - name: Run test suite
         # -rs so any skip is listed rather than hidden; the embedder check above
         # guarantees the integration tests are not silently skipped.
-        run: python3 -m pytest tests/ -v --tb=short -rs
+        run: python3 -m pytest tests/ -v --tb=short -rs --cov --cov-report=term-missing --cov-report=xml
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          if-no-files-found: ignore
 
       - name: Lint
         # Runs even when tests fail, so a PR gets both signals at once.
@@ -58,12 +66,8 @@ jobs:
           ruff format --check .
 
       - name: Type check
-        # Advisory for now: mypy is configured in pyproject.toml but the
-        # codebase is not yet annotated to satisfy it. Flip to blocking once
-        # the count reaches zero.
         if: always()
-        continue-on-error: true
-        run: mypy config.py embeddings.py version.py router retrieval modules generation baseline api indexing db tree_store
+        run: mypy .
 
   frontend:
     runs-on: ubuntu-latest

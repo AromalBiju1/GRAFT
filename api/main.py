@@ -379,10 +379,10 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=422, detail="JSON payload must be an object")
 
-    text = payload.get("text")
+    raw_text = payload.get("text")
     document_id = payload.get("document_id")
     source = payload.get("source")
-    if not isinstance(text, str) or not text.strip():
+    if not isinstance(raw_text, str) or not raw_text.strip():
         raise HTTPException(status_code=422, detail="text must be a non-empty string")
     if not isinstance(document_id, str) or not document_id.strip():
         raise HTTPException(status_code=422, detail="document_id must be a non-empty string")
@@ -393,7 +393,7 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
             status_code=422, detail="document_id must contain alphanumeric characters"
         )
 
-    nodes = index_document(text, document_id=safe_doc_id, source=source)
+    nodes = index_document(raw_text, document_id=safe_doc_id, source=source)
     return {
         "document_id": safe_doc_id,
         "nodes_indexed": len(nodes),

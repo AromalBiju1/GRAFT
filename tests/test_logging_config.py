@@ -100,6 +100,7 @@ class ConfigureLoggingTests(unittest.TestCase):
         stream = io.StringIO()
         configure_logging("info")
         handler = logging.getLogger().handlers[0]
+        assert isinstance(handler, logging.StreamHandler)
         handler.setStream(stream)
         try:
             logging.getLogger("api.main").info("hello")

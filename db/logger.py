@@ -133,8 +133,10 @@ def log_query(
                 accuracy_flag,
             ),
         )
-        assert cursor.lastrowid is not None
-        return int(cursor.lastrowid)
+        row_id = cursor.lastrowid
+        if row_id is None:
+            raise RuntimeError("insert returned no row id")
+        return int(row_id)
 
 
 def update_accuracy(log_id: int, accuracy_flag: str | None) -> None:

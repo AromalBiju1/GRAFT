@@ -14,17 +14,20 @@ NUMERIC_CONTEXT = [passage("a", "Revenue was 1200 in 2023 and 1500 in 2024.", 0.
 class TestNumericReasoning:
     def test_extracts_numbers_from_context(self) -> None:
         result = NumericReasoningModule()(REQUEST_ID, "extract the figures", NUMERIC_CONTEXT)
+        assert isinstance(result.result, dict)
         assert 1200.0 in result.result["numbers_found"]
         assert 1500.0 in result.result["numbers_found"]
         assert result.result["count"] >= 2
 
     def test_sum_query_returns_sum(self) -> None:
         result = NumericReasoningModule()(REQUEST_ID, "what is the total", NUMERIC_CONTEXT)
+        assert isinstance(result.result, dict)
         assert result.metadata["operation"] == "sum"
         assert result.result["result"] == sum(result.result["numbers_found"])
 
     def test_average_query_returns_mean(self) -> None:
         result = NumericReasoningModule()(REQUEST_ID, "what is the average", NUMERIC_CONTEXT)
+        assert isinstance(result.result, dict)
         assert result.metadata["operation"] == "average"
         numbers = result.result["numbers_found"]
         assert result.result["result"] == pytest.approx(sum(numbers) / len(numbers))
@@ -32,6 +35,7 @@ class TestNumericReasoning:
     def test_difference_query_returns_subtraction(self) -> None:
         context = [passage("a", "Revenue was 1200 and costs were 900.", 0.9)]
         result = NumericReasoningModule()(REQUEST_ID, "what is the difference", context)
+        assert isinstance(result.result, dict)
         assert result.metadata["operation"] == "difference"
         assert result.result["result"] == 1200.0 - 900.0
         assert result.result["operands"] == [1200.0, 900.0]
@@ -40,6 +44,7 @@ class TestNumericReasoning:
         result = NumericReasoningModule()(
             REQUEST_ID, "what is the total", [passage("a", "no digits here", 0.9)]
         )
+        assert isinstance(result.result, dict)
         assert result.metadata["operation"] == "no_numbers"
         assert result.confidence <= 0.2
         assert result.result["result"] is None
@@ -56,12 +61,14 @@ class TestNumericReasoning:
     def test_numbers_with_thousands_separators_are_parsed(self) -> None:
         context = [passage("a", "The total was 1,200 and the other was 1,500.", 0.9)]
         result = NumericReasoningModule()(REQUEST_ID, "sum", context)
+        assert isinstance(result.result, dict)
         assert 1200.0 in result.result["numbers_found"]
         assert 1500.0 in result.result["numbers_found"]
 
     def test_sum_excludes_years_from_operands(self) -> None:
         result = NumericReasoningModule()(REQUEST_ID, "what is the total revenue", NUMERIC_CONTEXT)
 
+        assert isinstance(result.result, dict)
         assert result.result["result"] == 2700.0
         assert result.result["numbers_found"] == [1200.0, 1500.0]
         assert result.metadata["excluded_years"] == 2
@@ -74,6 +81,7 @@ class TestNumericReasoning:
             context,
         )
 
+        assert isinstance(result.result, dict)
         assert result.metadata["operation"] == "difference"
         assert result.result["result"] == 300.0
         assert result.result["operands"] == [1200.0, 900.0]
@@ -82,6 +90,7 @@ class TestNumericReasoning:
         context = [passage("a", "Revenue was $1.2 million in 2023 and $300,000 in 2024.", 0.9)]
         result = NumericReasoningModule()(REQUEST_ID, "what is the total revenue", context)
 
+        assert isinstance(result.result, dict)
         assert result.result["result"] == 1_500_000.0
         assert result.result["unit"] == "$"
         assert result.result["formatted"] == "$1,500,000"
@@ -94,6 +103,7 @@ class TestNumericReasoning:
             [passage("table", table, 0.9)],
         )
 
+        assert isinstance(result.result, dict)
         assert result.result["result"] == 300.0
         assert result.result["numbers_found"] == [100.0, 200.0]
         assert result.metadata["table_used"] is True
@@ -106,6 +116,7 @@ class TestNumericReasoning:
             context,
         )
 
+        assert isinstance(result.result, dict)
         assert result.metadata["operation"] == "percent_change"
         assert result.result["result"] == pytest.approx(25.0)
         assert result.result["unit"] == "%"
@@ -123,6 +134,7 @@ class TestNumericReasoning:
         context = [passage("a", "Module 2 has 13 questions. Revenue was 1200.", 0.9)]
         result = NumericReasoningModule()(REQUEST_ID, "what is the total revenue", context)
 
+        assert isinstance(result.result, dict)
         assert result.result["result"] == 1200.0
         assert result.result["numbers_found"] == [1200.0]
 

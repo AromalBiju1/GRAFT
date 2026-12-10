@@ -31,6 +31,7 @@ class TestContradictionDetection:
         result = ContradictionDetectionModule()(
             REQUEST_ID, "is there a conflict?", [passage("a", "only source", 0.9)]
         )
+        assert isinstance(result.result, dict)
         assert result.result["conflicts"] == []
         assert result.confidence <= 0.35
         assert result.metadata["reason"] == "insufficient_context"
@@ -42,26 +43,29 @@ class TestContradictionDetection:
             passage("b", "This maximum segment size of 1460 bytes is the limit.", 0.9),
         ]
         result = ContradictionDetectionModule()(REQUEST_ID, "conflicts?", context)
+        assert isinstance(result.result, dict)
         assert result.result["conflicts"] == []
 
     def test_negation_mismatch_is_flagged(self) -> None:
         context = [passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)]
         result = ContradictionDetectionModule()(REQUEST_ID, "conflicts?", context)
+        assert isinstance(result.result, dict)
         assert len(result.result["conflicts"]) == 1
         assert result.confidence > 0.7
 
     def test_result_has_conflicts_list_and_summary(self) -> None:
         context = [passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)]
         result = ContradictionDetectionModule()(REQUEST_ID, "conflicts?", context).result
+        assert isinstance(result, dict)
         assert isinstance(result["conflicts"], list)
         assert isinstance(result["summary"], str)
         assert result["summary"]
 
     def test_each_conflict_has_the_documented_fields(self) -> None:
         context = [passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)]
-        conflict = ContradictionDetectionModule()(REQUEST_ID, "conflicts?", context).result[
-            "conflicts"
-        ][0]
+        payload = ContradictionDetectionModule()(REQUEST_ID, "conflicts?", context).result
+        assert isinstance(payload, dict)
+        conflict = payload["conflicts"][0]
         assert {"passage_a", "passage_b", "overlap", "signal"} <= set(conflict)
         assert conflict["passage_a"]["chunk_id"] == "a"
         assert conflict["passage_b"]["chunk_id"] == "b"
@@ -74,11 +78,13 @@ class TestContradictionDetection:
             passage("b", "The garden needs watering every morning.", 0.9),
         ]
         result = ContradictionDetectionModule()(REQUEST_ID, "conflicts?", context)
+        assert isinstance(result.result, dict)
         assert result.result["conflicts"] == []
 
     def test_summary_reports_zero_conflicts(self) -> None:
         context = [passage("a", AGREEING_A, 0.9), passage("b", AGREEING_B, 0.9)]
         result = ContradictionDetectionModule()(REQUEST_ID, "conflicts?", context)
+        assert isinstance(result.result, dict)
         assert result.result["conflicts"] == []
         assert "no contradictions" in result.result["summary"].lower()
 
@@ -122,6 +128,7 @@ def test_nli_threshold_and_labels(label, score, expected):
     context = [passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)]
     result = ContradictionDetectionModule(client)(REQUEST_ID, "conflicts?", context)
     client.predict.assert_called_once_with(AGREEING_A, CONTRADICTING_B)
+    assert isinstance(result.result, dict)
     assert set(result.result) == {"conflicts", "summary"}
     assert len(result.result["conflicts"]) == expected
     assert result.metadata["nli_pairs"] == 1
@@ -144,6 +151,7 @@ def test_nli_evaluates_matching_polarity_in_deterministic_order():
     ]
     context = [passage(str(i), text, 0.9) for i, text in enumerate(texts)]
     result = ContradictionDetectionModule(client)(REQUEST_ID, "conflicts?", context)
+    assert isinstance(result.result, dict)
     assert len(result.result["conflicts"]) == 3
     assert [call.args for call in client.predict.call_args_list] == [
         (texts[0], texts[1]),
@@ -170,6 +178,7 @@ def test_unavailable_client_preserves_fallback(error):
     client.predict.side_effect = error
     context = [passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)]
     result = ContradictionDetectionModule(client)(REQUEST_ID, "conflicts?", context)
+    assert isinstance(result.result, dict)
     conflict = result.result["conflicts"][0]
     assert conflict["signal"] == "negation_mismatch"
     assert "nli_label" not in conflict
@@ -246,6 +255,7 @@ def test_inference_failure_uses_heuristic(monkeypatch):
         "conflicts?",
         [passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)],
     )
+    assert isinstance(result.result, dict)
     assert result.result["conflicts"][0]["signal"] == "negation_mismatch"
 
 
@@ -263,6 +273,7 @@ def test_invalid_scores_use_fallback(score):
         "conflicts?",
         [passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)],
     )
+    assert isinstance(result.result, dict)
     assert result.result["conflicts"][0]["signal"] == "negation_mismatch"
 
 
@@ -274,6 +285,7 @@ def test_full_text_is_used_but_evidence_stays_truncated():
         REQUEST_ID, "conflicts?", [passage("a", text, 0.9), passage("b", CONTRADICTING_B, 0.9)]
     )
     client.predict.assert_called_once_with(text, CONTRADICTING_B)
+    assert isinstance(result.result, dict)
     assert result.result["conflicts"][0]["passage_a"]["text"] == text[:400]
 
 
@@ -293,6 +305,7 @@ def test_mixed_nli_and_fallback_results():
             passage("c", CONTRADICTING_B, 0.9),
         ],
     )
+    assert isinstance(result.result, dict)
     assert [c["signal"] for c in result.result["conflicts"]] == [
         "negation_mismatch",
         "nli_contradiction",

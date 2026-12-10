@@ -6,6 +6,7 @@ import json
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -37,15 +38,15 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
     ChromaVectorStore.reset_shared_cache()
 
 
-def parse_sse_events(response_text: str) -> list[tuple[str, dict]]:
-    events = []
+def parse_sse_events(response_text: str) -> list[tuple[str, Any]]:
+    events: list[tuple[str, Any]] = []
     blocks = response_text.strip().split("\n\n")
     for block in blocks:
         if not block.strip():
             continue
         lines = block.split("\n")
         event_name = None
-        data = None
+        data: Any = None
         for line in lines:
             if line.startswith("event: "):
                 event_name = line[len("event: ") :].strip()
