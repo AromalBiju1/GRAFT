@@ -974,3 +974,7 @@ Entry shape is identical to `GET /analytics/queries`.
 
 Contract update **v1.7** — added Section 16 query analytics endpoints
 (`api/routes/analytics.py`, registered in `api/main.py`).
+
+Contract update **v1.8** — removed the obsolete Embedding & Clustering
+documentation for `indexing/embed_cluster.py`. Clustering and
+summarisation are documented under Section 13 (`RecursiveSummarizer`).

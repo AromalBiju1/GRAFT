@@ -99,7 +99,7 @@ def _hint_fires(pattern: re.Pattern[str], query: str) -> bool:
 # intent (see :func:`_is_negated`), so "this is not a comparison" stops
 # inflating the tier the same way a real comparison does.
 _NUMERIC_HINTS = re.compile(
-    r"(\$?\d[\d,]*(?:\.\d+)?[%$€₹]?|\btables?\b|\bcolumns?\b|\bsums?\b|\baverages?\b|\btotals?\b|compare.*\d)",
+    r"(\$?\d[\d,]*(?:\.\d+)?[%$€₹]?|\btables?\b|\bcolumns?\b|\bsums?\b|\baverages?\b|\btotals?\b)",
     re.I,
 )
 _MULTI_HOP_HINTS = re.compile(
