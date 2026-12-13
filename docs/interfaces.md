@@ -962,6 +962,94 @@ Response:
 }
 ```
 
+Entry shape is identical to `GET /analytics/queries`.
+
+---
+
+## 17. SSE Chat Endpoint (`POST /api/chat`)
+
+Streaming chat endpoint over uploaded documents or the full indexed corpus,
+implemented in `api/uploads.py` and registered on `api/main.py` via
+`include_router`. Covered by `tests/test_chat_endpoint.py`.
+
+### Pipeline Parity & Filtering
+
+- `run_query(prompt, doc_ids)` in `api/uploads.py` delegates directly to
+  `api.query_runner.execute_query`, the same shared pipeline used by
+  `POST /query` (`route -> retrieve -> specialist modules -> synthesize -> log_query`).
+- When `file_ids` is non-empty, `run_query` restricts retrieval to those
+  uploaded `document_id` values:
+  - Single file (`len(doc_ids) == 1`): `filters={"document_id": doc_ids[0]}`
+  - Multiple files (`len(doc_ids) > 1`): `filters={"document_id": {"$in": doc_ids}}`
+- `retrieval.retrieve` composes `filters` with the router's `level` filter via
+  Chroma's `$and` operator (Section 5). When `file_ids` is empty (`[]`), retrieval
+  searches the entire indexed collection.
+- Synthesis completes inside `execute_query` before any `meta` or `token` SSE
+  event is emitted.
+
+### Request
+
+```json
+{
+  "prompt": "What does GRAFT construct?",
+  "file_ids": ["<upload_id>"]
+}
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `prompt` | string | required | Non-empty user prompt (whitespace-only prompts return HTTP `422`) |
+| `file_ids` | array[string] | `[]` | Uploaded file IDs from `POST /api/files`; `[]` queries the full corpus |
+
+### Response (`text/event-stream`)
+
+Each message is formatted as `event: <name>\ndata: <json>\n\n` with headers
+`Cache-Control: no-cache` and `X-Accel-Buffering: no`.
+
+1. **`status`** (zero or more, only while an ID in `file_ids` is still `"uploaded"` or `"parsing"`, up to `CHAT_FILE_WAIT_TIMEOUT_SECONDS = 60.0`):
+   ```json
+   {"file": "<upload_id>", "status": "parsing", "state": "parsing"}
+   ```
+2. **`meta`** (emitted once after `run_query` finishes; `evidence[*].source` resolves uploaded filenames from `FILES` or SQLite):
+   ```json
+   {
+     "routing": {
+       "complexity": "simple",
+       "confidence": 0.9,
+       "retrieval_depth": 0,
+       "activated_modules": ["fact_lookup"]
+     },
+     "evidence": [
+       {
+         "source": "sample_test_doc.txt",
+         "page": null,
+         "chunk_id": "...",
+         "node_id": "...",
+         "level": 0,
+         "score": 0.91,
+         "text": "...",
+         "document_id": "<upload_id>"
+       }
+     ],
+     "module_results": [],
+     "latency_ms": 12.4
+   }
+   ```
+3. **`token`** (one or more, emitted sequentially after `meta`):
+   ```json
+   {"t": "GRAFT ", "text": "GRAFT "}
+   ```
+4. **`done`** (terminal event on success):
+   ```json
+   {}
+   ```
+5. **`error`** (terminal event on unknown/failed/timed-out upload or runtime failure):
+   ```json
+   {"message": "Could not process document: unknown file"}
+   ```
+
+---
+
 ## Related documentation
 
 - [Architecture overview](architecture.md): how the pipeline stages fit together and
@@ -969,12 +1057,13 @@ Response:
 - [Architecture decision records](adr/): why the system is designed the way it is.
 - [Scope and MVP definition](scope.md): what is in and out of scope.
 
-
-Entry shape is identical to `GET /analytics/queries`.
-
 Contract update **v1.7** — added Section 16 query analytics endpoints
 (`api/routes/analytics.py`, registered in `api/main.py`).
 
 Contract update **v1.8** — removed the obsolete Embedding & Clustering
 documentation for `indexing/embed_cluster.py`. Clustering and
 summarisation are documented under Section 13 (`RecursiveSummarizer`).
+
+Contract update **v1.9** — added Section 17 `POST /api/chat` SSE contract
+(`api/uploads.py`, delegating to `api.query_runner.execute_query` with
+`document_id` filtering).
