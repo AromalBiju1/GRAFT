@@ -391,3 +391,24 @@ class TestThresholds:
         _, near = self._at(monkeypatch, hi + room * 0.1)
         _, far = self._at(monkeypatch, hi + room * 0.5)
         assert far > near
+
+
+class TestIdentifierScoping:
+    def test_spec_identifiers_do_not_trigger_numeric_reasoning(self) -> None:
+        """Standard/protocol numbers like RFC 793 must stay simple fact lookups."""
+        for q in (
+            "In what year was RFC 793 published?",
+            "Which protocol does RFC 2616 specify?",
+            "Which cipher suite does RFC 5246 identify?",
+        ):
+            decision = route(q)
+            assert decision.complexity == "simple", q
+            assert decision.activated_modules == ["fact_lookup"], q
+
+    def test_reconcile_query_activates_multi_hop(self) -> None:
+        decision = route(
+            "Is TLS_RSA_WITH_AES_128_CBC_SHA mandatory or removed? "
+            "Reconcile what RFC 5246 and RFC 8446 say."
+        )
+        assert decision.complexity in {"moderate", "complex"}
+        assert "multi_hop" in decision.activated_modules

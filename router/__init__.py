@@ -61,6 +61,15 @@ _WORD_NEGATION_RE = re.compile(
 #: Any word-like token (keeps contractions whole for the window scan).
 _WORD_TOKEN_RE = re.compile(r"[\w']+")
 
+#: Specification, protocol, and algorithm identifiers whose embedded numbers
+#: name a standard or version rather than a numeric quantity/calculation.
+_IDENTIFIER_NUMBER_RE = re.compile(
+    r"\b(?:RFC|IEEE|ISO|IEC|NIST|SP|TLS|SSL|HTTP|IPv[46]|WMT|SHA|AES)[-_/\s]*\d+(?:\.\d+)*(?:-[A-Za-z0-9_]+)*\b"
+    r"|\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b"
+    r"|\bv\d+(?:\.\d+)+\b",
+    re.I,
+)
+
 
 _CLAUSE_BOUNDARY_RE = re.compile(
     r"[;!?]|(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\betc)(?<!\bfig)\.\s+",
@@ -103,7 +112,7 @@ _NUMERIC_HINTS = re.compile(
     re.I,
 )
 _MULTI_HOP_HINTS = re.compile(
-    r"(\bcompar\w+|\bcontrast\w+|\bdifferences?\b|\brelationships?\b"
+    r"(\bcompar\w+|\bcontrast\w+|\bdifferences?\b|\brelationships?\b|\breconcil\w*"
     r"|\bacross\b|\bbetween\s+\S+(?:\s+\S+){0,3}\s+and\b|\bboth\b|\ball three\b|\bmultiple\b)",
     re.I,
 )
@@ -199,7 +208,8 @@ def complexity_score(query: str) -> float:
     # "compare A and B" stays cheaper than "compare A and B and explain why".
     extra_ops = min(max(0, operations - 1), COMPOUND_SATURATION_OPS - 1)
 
-    numeric_signal = 1.0 if _hint_fires(_NUMERIC_HINTS, q) else 0.0
+    numeric_query = _IDENTIFIER_NUMBER_RE.sub(" __ID__ ", q)
+    numeric_signal = 1.0 if _hint_fires(_NUMERIC_HINTS, numeric_query) else 0.0
     multi_hop_signal = 1.0 if _hint_fires(_MULTI_HOP_HINTS, q) else 0.0
     contradiction_signal = 1.0 if _hint_fires(_CONTRADICTION_HINTS, q) else 0.0
 
@@ -285,9 +295,10 @@ def route(query: str, *, retrieval_depth_override: int | None = None) -> Routing
     activated: list[str] = ["fact_lookup"]
 
     if complexity != "simple":
+        numeric_query = _IDENTIFIER_NUMBER_RE.sub(" __ID__ ", query)
         if _hint_fires(_CONTRADICTION_HINTS, query):
             activated.append("contradiction_detection")
-        if _hint_fires(_NUMERIC_HINTS, query):
+        if _hint_fires(_NUMERIC_HINTS, numeric_query):
             activated.append("numeric_reasoning")
         if _hint_fires(_MULTI_HOP_HINTS, query) or _COMPOUND_OPERATION_COUNT(query) > 1:
             activated.append("multi_hop")
