@@ -18,10 +18,13 @@ from modules.contradiction_detection import ContradictionDetectionModule
 from modules.fact_lookup import FactLookupModule
 from modules.multi_hop import MultiHopModule
 from modules.numeric_reasoning import NumericReasoningModule
-from retrieval import retrieve
+from retrieval import retrieve as _default_retrieve
+from retrieval import retrieve_adaptive
 from router import route
 
 logger = logging.getLogger(__name__)
+#: Preserve test monkeypatching of ``api.query_runner.retrieve``.
+retrieve = _default_retrieve
 
 MODULE_REGISTRY: dict[str, Any] = {
     "fact_lookup": FactLookupModule(),
@@ -78,12 +81,23 @@ def execute_query(
     # 2. Retrieve
     q_emb = _embed_query(query_text)
     try:
-        retrieved = retrieve(
-            q_emb,
-            n_results=5,
-            retrieval_depth=decision.retrieval_depth,
-            filters=filters,
-        )
+        if retrieve is _default_retrieve:
+            retrieved = retrieve_adaptive(
+                query_text,
+                q_emb,
+                retrieval_depth=decision.retrieval_depth,
+                activated_modules=decision.activated_modules,
+                n_results=5,
+                filters=filters,
+                embedder=_embed_query,
+            )
+        else:
+            retrieved = retrieve(
+                q_emb,
+                n_results=5,
+                retrieval_depth=decision.retrieval_depth,
+                filters=filters,
+            )
     except HTTPException:
         raise
     except Exception as exc:

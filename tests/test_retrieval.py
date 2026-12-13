@@ -16,7 +16,7 @@ import pytest
 from config import settings
 from embeddings import embed_text
 from indexing.pipeline import index_document
-from retrieval import MAX_RETRIEVAL_DEPTH, retrieve
+from retrieval import MAX_RETRIEVAL_DEPTH, retrieve, retrieve_adaptive
 
 DOC_TEXT = (
     "The transmission control protocol provides reliable ordered delivery. "
@@ -136,3 +136,40 @@ class TestShape:
         for hit in retrieve(embed_text("ports"), n_results=3, retrieval_depth=1):
             assert {"chunk_id", "text", "distance", "score", "metadata"} <= set(hit)
             assert isinstance(hit["metadata"], dict)
+
+
+class TestAdaptiveMultiHop:
+    def test_retrieve_adaptive_preserves_doc_diversity_across_two_entities(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from config import settings
+        from indexing.pipeline import index_document
+        from vector_store import ChromaVectorStore
+
+        monkeypatch.setattr(settings, "embedding_provider", "stub")
+        monkeypatch.setattr(settings, "chroma_path", tmp_path / "chroma")
+        try:
+            index_document(
+                "RFC 793 was published in September 1981 and defines TCP.",
+                document_id="rfc-editor.org_rfc_rfc793.txt",
+                source="rfc793.pdf",
+            )
+            index_document(
+                "RFC 9293 was published in August 2022 and obsoletes RFC 793.",
+                document_id="rfc9293",
+                source="rfc9293.pdf",
+            )
+
+            query = "Comparing RFC 793 with RFC 9293, how many years separate their dates?"
+            hits = retrieve_adaptive(
+                query,
+                embed_text(query),
+                retrieval_depth=2,
+                activated_modules=["fact_lookup", "multi_hop"],
+                n_results=2,
+                embedder=embed_text,
+            )
+            doc_ids = {h["metadata"]["document_id"] for h in hits}
+            assert doc_ids == {"rfc-editor.org_rfc_rfc793.txt", "rfc9293"}
+        finally:
+            ChromaVectorStore.reset_shared_cache()

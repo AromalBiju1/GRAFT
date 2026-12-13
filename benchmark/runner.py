@@ -405,11 +405,25 @@ def run_graft(
     depth_override = None if setup is None else setup.retrieval_depth
     decision = route(query, retrieval_depth_override=depth_override)
     activated = _setup_modules(setup, decision.activated_modules)
-    retrieved = retriever(
-        embedder(query),
-        n_results=GRAFT_N_RESULTS,
-        retrieval_depth=decision.retrieval_depth,
-    )
+    from retrieval import retrieve as _real_retrieve
+    from retrieval import retrieve_adaptive as _retrieve_adaptive
+
+    query_embedding = embedder(query)
+    if retriever is _real_retrieve and (setup is None or setup.name != "depth_always_0"):
+        retrieved = _retrieve_adaptive(
+            query,
+            query_embedding,
+            retrieval_depth=decision.retrieval_depth,
+            activated_modules=activated,
+            n_results=GRAFT_N_RESULTS,
+            embedder=embedder,
+        )
+    else:
+        retrieved = retriever(
+            query_embedding,
+            n_results=GRAFT_N_RESULTS,
+            retrieval_depth=decision.retrieval_depth,
+        )
     module_results: list[ModuleResult] = [
         registry[name](request_id, query, retrieved) for name in activated if name in registry
     ]
