@@ -269,6 +269,22 @@ class TestLLMSynthesis:
 
         assert len(client.call_args.args[0]) <= 900
 
+    def test_full_module_evidence_compacts_instead_of_starving_passages(self) -> None:
+        """Duplicate module evidence JSON must not crowd out ranked passages [2..5]."""
+        context = [passage(f"c{i}", f"passage {i} detail " + "w" * 120) for i in range(5)]
+        modules = [
+            {
+                "module": "multi_hop",
+                "confidence": 0.85,
+                "result": "---\n".join(c["text"] for c in context[:3]),
+                "evidence": context[:3],
+            }
+        ]
+        prompt = build_prompt("Compare all passages", context, modules, max_chars=1600)
+        assert len(prompt) <= 1600
+        for i in range(1, 6):
+            assert f"[{i}] " in prompt
+
 
 class TestProviderFactory:
     @pytest.mark.parametrize("provider", ["gemini", "openai"])

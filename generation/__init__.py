@@ -100,7 +100,16 @@ def _compact_modules(module_results: list[dict[str, Any]]) -> str:
             item["confidence"] = module["confidence"]
         if "result" in module:
             value = module["result"]
-            if isinstance(value, str):
+            if (
+                module.get("module") == "multi_hop"
+                and isinstance(value, str)
+                and "---" in value
+                and len(value) > 160
+            ):
+                # Multi-hop raw concatenation duplicates Retrieved context; keep a short marker
+                # so structured numeric/contradiction outputs and passages keep prompt budget.
+                text = "Cross-passage context chained from top retrieved hops."
+            elif isinstance(value, str):
                 text = value
             else:
                 try:
@@ -110,6 +119,16 @@ def _compact_modules(module_results: list[dict[str, Any]]) -> str:
             item["result"] = text[:MAX_COMPACT_MODULE_CHARS]
         compact.append(item)
     return json.dumps(compact, indent=2, sort_keys=True, ensure_ascii=False)
+
+
+def _all_ranked_passages_fit(context: list[dict[str, Any]], selected: str) -> bool:
+    """True when every top-k passage fits in *selected* without dropping or truncating."""
+    ranked = context[:MAX_CONTEXT_CHUNKS]
+    if not ranked:
+        return True
+    expected_len = sum(len(f"[{i}] {c.get('text') or ''}") for i, c in enumerate(ranked, start=1))
+    expected_len += 2 * (len(ranked) - 1)
+    return f"[{len(ranked)}] " in selected and len(selected) >= expected_len
 
 
 def build_prompt(
@@ -122,27 +141,28 @@ def build_prompt(
 
     ``max_chars`` caps the whole prompt. Retrieval hits are added in rank order
     until the next one would exceed the budget; the first hit is truncated if it
-    cannot fit on its own. If the module JSON alone is too large, a compact
-    summary is tried next, then modules are dropped entirely. This keeps
-    small-context local models (for example a llama.cpp server started with
-    ``--ctx-size 2048``) from rejecting the request outright.
+    cannot fit on its own. If the module JSON would starve ranked passages or
+    exceed the budget, a compact summary (dropping duplicated evidence) is tried
+    next, then modules are dropped entirely. This keeps small-context local
+    models (for example a llama.cpp server started with ``--ctx-size 2048``)
+    from either dropping evidence or rejecting the request outright.
     """
     budget = MAX_PROMPT_CHARS if max_chars is None else max(max_chars, 1)
 
     full_modules = json.dumps(module_results, indent=2, sort_keys=True, ensure_ascii=False)
-    prompt = _render_prompt(
-        query, _select_passages(query, context, full_modules, budget), full_modules
-    )
-    if len(prompt) <= budget:
+    selected_full = _select_passages(query, context, full_modules, budget)
+    prompt = _render_prompt(query, selected_full, full_modules)
+    if len(prompt) <= budget and (
+        not module_results or _all_ranked_passages_fit(context, selected_full)
+    ):
         return prompt
 
     compact_modules = _compact_modules(module_results)
-    prompt = _render_prompt(
-        query,
-        _select_passages(query, context, compact_modules, budget),
-        compact_modules,
-    )
-    if len(prompt) <= budget:
+    selected_compact = _select_passages(query, context, compact_modules, budget)
+    prompt = _render_prompt(query, selected_compact, compact_modules)
+    if len(prompt) <= budget and (
+        not module_results or len(selected_compact) >= len(selected_full)
+    ):
         return prompt
 
     no_modules = "[]"
