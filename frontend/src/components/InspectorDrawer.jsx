@@ -127,6 +127,9 @@ export default function InspectorDrawer({
                     <div className="source-meta-line">
                       <span>{formatLevelShort(item.level)}</span>
                       {item.page != null && <span>· p. {item.page}</span>}
+                      {item.chunk_id && (
+                        <span className="source-chunk-id">· {item.chunk_id}</span>
+                      )}
                     </div>
 
                     {scorePct !== null && (
