@@ -1,6 +1,75 @@
 # Setup & Development
 
-## Prerequisites
+## Quick Start with Docker
+
+The fastest way to run both the GRAFT backend and frontend together is with Docker Compose.
+
+### Prerequisites
+
+- [Docker](https://docs.docker.com/get-docker/) and Docker Compose v2 (`docker compose`)
+- Git
+
+### 1. Configure environment variables
+
+Copy the example environment file in the repository root. The default configuration runs GRAFT locally with deterministic answer synthesis (no API keys required):
+
+```bash
+cp .env.example .env
+# Windows PowerShell:
+# Copy-Item .env.example .env
+```
+
+Optional: to enable LLM-synthesized answers, edit `.env` and set `LLM_ENABLED=true`, `LLM_PROVIDER`, and the corresponding provider API key (for example `GROQ_API_KEY` or `GEMINI_API_KEY`). Keep secrets in `.env` so they are never baked into container images.
+
+### 2. Start GRAFT with Docker Compose
+
+From the repository root, build and start both services:
+
+```bash
+docker compose up --build
+```
+
+> **Note:** On the very first startup, the backend downloads and warms up the `all-MiniLM-L6-v2` embedding model, which can take a short while. Once ready:
+> - **Frontend UI:** `http://localhost:3000`
+> - **Backend API health check:** `http://localhost:8000/health`
+
+To run in the background instead, add `-d` (`docker compose up -d --build`). Stop the stack with `docker compose down` (uploaded documents, Chroma vectors, and SQLite logs persist across restarts in the Docker volume; add `-v` only if you want a clean reset).
+
+### 3. Index a sample document
+
+You can index a document either through the web UI or directly via the API:
+
+- **Via the web UI (`http://localhost:3000`):**
+  1. Click the attachment/upload control in the input bar and choose a sample file from `data/sample_docs/` (for example, `data/sample_docs/rfc-editor.org_rfc_rfc8446.txt.pdf`).
+  2. Wait for the upload badge to finish indexing and show ready.
+
+- **Via `curl` (text payload):**
+  ```bash
+  curl -X POST http://localhost:8000/index \
+    -H "Content-Type: application/json" \
+    -d '{"text":"TLS 1.3 (RFC 8446) removes obsolete cryptographic algorithms and introduces a 1-RTT handshake.","document_id":"tls13_sample","source":"rfc8446_sample.txt"}'
+  ```
+
+### 4. Submit a question
+
+- **Via the web UI:** Type a question related to your indexed document in the chat box (e.g., `"What handshake does TLS 1.3 introduce?"`) and press **Enter** or click **Send**.
+- **Via `curl`:**
+  ```bash
+  curl -X POST http://localhost:8000/query \
+    -H "Content-Type: application/json" \
+    -d '{"query":"What handshake does TLS 1.3 introduce?"}'
+  ```
+
+### 5. View the generated answer
+
+- **In the web UI:** The generated answer streams directly into the conversation feed, and you can inspect the retrieved evidence passages and routing details in the inspector/evidence view.
+- **In the API response:** The JSON response returns `answer`, along with `evidence` (source, chunk, and similarity score), `routing`, `module_results`, and `latency_ms`.
+
+---
+
+## Manual Local Setup
+
+### Prerequisites
 
 - Python 3.10+ (3.11 recommended)
 - Node 18+ for the frontend (optional for backend-only work)

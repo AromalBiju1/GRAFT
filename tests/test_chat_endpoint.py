@@ -137,11 +137,18 @@ def test_chat_document_query(client: TestClient) -> None:
     assert "meta" in event_names
     assert "token" in event_names
     assert "done" in event_names
+    meta_idx = event_names.index("meta")
+    first_token_idx = event_names.index("token")
+    assert meta_idx < first_token_idx
+    assert event_names[-1] == "done"
 
     meta_event = next(e[1] for e in events if e[0] == "meta")
+    assert "routing" in meta_event
+    assert "complexity" in meta_event["routing"]
     evidence = meta_event.get("evidence", [])
     assert len(evidence) > 0
-    assert any("sample_test_doc.txt" in str(ev.get("source", "")) for ev in evidence)
+    assert all(ev.get("document_id") == fid for ev in evidence)
+    assert all(ev.get("source") == "sample_test_doc.txt" for ev in evidence)
 
     # 4. Querying "All corpus" (file_ids=[]) should still resolve uploaded filename, not raw UUID
     all_corpus_resp = client.post(
@@ -155,3 +162,46 @@ def test_chat_document_query(client: TestClient) -> None:
     matching = [ev for ev in all_evidence if ev.get("document_id") == fid]
     if matching:
         assert all(ev.get("source") == "sample_test_doc.txt" for ev in matching)
+
+
+def test_chat_multi_document_filter(client: TestClient) -> None:
+    docs = [
+        ("alpha.txt", b"Alpha policy states that remote backups run nightly at midnight."),
+        ("beta.txt", b"Beta policy states that encryption keys rotate every thirty days."),
+    ]
+    fids: list[str] = []
+    for filename, content in docs:
+        upload_resp = client.post(
+            "/api/files",
+            files={"file": (filename, content, "text/plain")},
+        )
+        assert upload_resp.status_code == 201
+        fid = upload_resp.json()["id"]
+        fids.append(fid)
+        for _ in range(50):
+            stat_resp = client.get(f"/api/files/{fid}")
+            assert stat_resp.status_code == 200
+            status = stat_resp.json()["status"]
+            if status == "ready":
+                break
+            if status == "failed":
+                raise AssertionError(f"Indexing failed: {stat_resp.json().get('error')}")
+            time.sleep(0.1)
+        else:
+            raise TimeoutError("File processing took too long")
+
+    chat_resp = client.post(
+        "/api/chat",
+        json={"prompt": "What do the alpha and beta policies state?", "file_ids": fids},
+    )
+    assert chat_resp.status_code == 200
+    events = parse_sse_events(chat_resp.text)
+    event_names = [e[0] for e in events]
+    assert event_names.index("meta") < event_names.index("token")
+    assert event_names[-1] == "done"
+
+    meta_event = next(e[1] for e in events if e[0] == "meta")
+    evidence = meta_event.get("evidence", [])
+    assert len(evidence) > 0
+    assert all(ev.get("document_id") in fids for ev in evidence)
+    assert all(ev.get("document_id") != "seed_doc" for ev in evidence)

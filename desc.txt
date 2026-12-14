@@ -34,9 +34,10 @@ GRAFT - current file and function checklist
 2) Root runtime and configuration
 - config.py
   Purpose: typed Settings loaded from environment/.env.
-  Covers LLM providers and keys, llama.cpp/Ollama/Groq endpoints, embedding
-  provider/model, Chroma path, SQLite log path, CORS, startup warmup,
-  router thresholds, and benchmark judge provider/model settings.
+  Covers LLM providers and keys, llama.cpp/Ollama/Groq endpoints, prompt
+  character budget, embedding provider/model, Chroma path, SQLite log path,
+  upload directory and size cap, CORS, startup warmup, router thresholds, and
+  benchmark judge provider/model settings.
 
 - embeddings.py
   Purpose: embedding abstraction.
@@ -81,9 +82,11 @@ GRAFT - current file and function checklist
 - api/uploads.py
   Purpose: Research Studio file-upload and streaming-chat API.
   Routes: POST /api/files, GET /api/files/{fid}, POST /api/chat.
-  Stores upload status in memory, parses and indexes documents in background
-  tasks, filters query retrieval by selected document IDs, and streams
-  metadata/tokens/done/error events as SSE.
+  Validates and persists upload records in SQLite via db/logger.py (with a
+  legacy in-memory FILES fallback for tests), parses and indexes documents in
+  background tasks, delegates run_query() to api/query_runner.py with optional
+  document_id filters, resolves uploaded filenames on evidence, and streams
+  status/meta/token/done/error events as SSE.
 
 - api/routes/indexing.py
   Purpose: standalone /index router for one or more PDF/DOCX uploads.
@@ -91,9 +94,9 @@ GRAFT - current file and function checklist
   persists nodes, and returns document/chunk/tree-level statistics.
 
 - api/routes/analytics.py
-  Purpose: read-only query analytics routes.
-  Provides /analytics/queries, /analytics/summary, and /analytics/slow by
-  reading db/logger.py records.
+  Purpose: query analytics routes over db/logger.py records.
+  Provides GET /analytics/queries, GET /analytics/summary,
+  GET /analytics/slow, and PATCH /analytics/queries/{log_id}/accuracy.
 
 - api/__init__.py
   Purpose: package marker for the API package.
@@ -102,11 +105,11 @@ GRAFT - current file and function checklist
   Purpose: minimal legacy FastAPI app with /health and the indexing router.
   Use api.main:app for the full GRAFT query/chat system.
 
-- backend/api/uploads.py
-  Purpose: legacy/compatibility upload module; the active upload implementation
-  is api/uploads.py.
-
 4) Indexing and tree construction
+- indexing/__init__.py
+  Purpose: public surface re-exporting indexing builders, chunkers, parsers,
+  summarizer, TreeNode, persist_tree_nodes, and ChromaVectorStore.
+
 - indexing/pipeline.py
   Purpose: canonical text -> chunks -> embedded tree -> Chroma pipeline.
   index_document() and persist_tree_nodes() orchestrate the rest of indexing;
@@ -156,20 +159,17 @@ GRAFT - current file and function checklist
   Purpose: adapter that validates and persists TreeNode objects into
   ChromaVectorStore in one batch.
 
-- indexing/vector_store/chroma_store.py
-  Purpose: indexing-side Chroma adapter/re-export target for persistent storage.
-
 - indexing/vector_store/__init__.py
   Purpose: exposes ChromaVectorStore and constants for indexing consumers.
 
 5) Vector store and tree compatibility packages
-- vector_store/__init__.py
-  Purpose: public re-export for ChromaVectorStore and default constants.
-
 - indexing/vector_store/chroma_store.py
   Purpose: canonical ChromaVectorStore implementation.
   Supports persistent storage, process-wide shared handles, upsert/insert_many,
   metadata filters, cosine search, result scoring, validation, and cache reset.
+
+- vector_store/__init__.py
+  Purpose: compatibility shim re-exporting ChromaVectorStore from indexing.
 
 - tree_store/__init__.py
   Purpose: compatibility re-export of indexing.tree_node.TreeNode.
@@ -245,15 +245,16 @@ GRAFT - current file and function checklist
 
 10) Storage, logging, and analytics
 - db/logger.py
-  Purpose: SQLite query logging.
-  init_db(), get_connection(), log_query(), update_accuracy(), and get_logs()
-  store query text, system, latency, modules fired, retrieval depth, timestamp,
-  and benchmark accuracy flags.
+  Purpose: SQLite persistence for query logs and uploaded document metadata.
+  Provides init_db(), get_connection(), log_query(), update_accuracy(), and
+  get_logs() for query_logs, plus create_upload(), update_upload_status(),
+  get_upload(), get_uploads_by_ids(), and mark_stale_uploads_failed() for
+  uploads.
 
 - db/graft_logs.db
   Purpose: default SQLite database file, if initialized.
 
-11) Developer launcher and scripts
+11) Developer launcher, containers, scripts, and sample data
 - scripts/dev.py
   Purpose: cross-platform one-command GRAFT launcher.
   Loads .env, chooses/reuses ports, starts local llama.cpp or Ollama as needed,
@@ -268,25 +269,35 @@ GRAFT - current file and function checklist
 - scripts/dev.sh / scripts/dev.ps1 / scripts/dev.bat
   Purpose: platform wrappers for scripts/dev.py.
 
+- Dockerfile / .dockerignore / docker-compose.yml
+  Purpose: containerized backend/frontend stack (non-root Python 3.11 API
+  with /health check, Node 22 Vite preview frontend, persistent graft_data and
+  hf_cache volumes).
+
+- data/sample_docs/
+  Purpose: sample PDF corpus (RFCs, technical papers, SP 800-53),
+  benchmark.jsonl, and sample_docs.md.
+
 - models/.gitkeep
   Purpose: placeholder for local .gguf model files.
 
 12) Frontend Research Studio
+- frontend/index.html / frontend/public/graft-logo.png / frontend/src/styles.css
+  Purpose: SPA shell, branding asset, and Research Studio theme/layout styles.
+
 - frontend/src/main.jsx
   Purpose: React/Vite application bootstrap.
 
 - frontend/src/App.jsx
   Purpose: top-level Research Studio state and orchestration.
-  Maintains sessions, active conversation, files, scope, inspector state,
-  upload progress, streaming query state, evidence, routing, and module results.
+  Maintains sessions, active conversation, theme, attachments, scope,
+  inspector drawer state, upload progress, streaming query state, evidence,
+  routing, and module results.
 
 - frontend/src/api.js
   Purpose: browser API client.
-  Validates PDF/DOCX/TXT uploads, uploads files, polls processing status,
-  streams /api/chat over SSE, and formats file sizes.
-
-- frontend/src/query.js
-  Purpose: compatibility/query helpers for the frontend.
+  Provides fetchHealth(), validate(), getExtension(), fmtSize(), uploadFile(),
+  pollFileStatus(), and sendChat() over SSE.
 
 - frontend/src/components/Sidebar.jsx
   Purpose: session and dossier navigation.
@@ -294,52 +305,56 @@ GRAFT - current file and function checklist
 - frontend/src/components/Feed.jsx
   Purpose: chat/research message feed.
 
+- frontend/src/components/MessageItem.jsx
+  Purpose: message card rendering markdown answers, inline citation pills,
+  routing summary, and inspector/export actions.
+
 - frontend/src/components/InputBar.jsx
-  Purpose: prompt input and send controls.
+  Purpose: prompt input, scope selector, and send controls.
 
 - frontend/src/components/AttachmentTray.jsx
   Purpose: attached-file queue, progress, ready/error display.
 
-- frontend/src/components/ResearchCard.jsx
-  Purpose: assistant result card with routing summary and actions.
-
-- frontend/src/components/ResearchInspector.jsx
-  Purpose: evidence/modules/citations inspector for the active result.
-
-- frontend/src/AnswerPanel.jsx
-  Purpose: final answer rendering.
-
-- frontend/src/EvidenceList.jsx
-  Purpose: supporting evidence cards with source metadata.
-
-- frontend/src/RoutingBadges.jsx
-  Purpose: complexity, confidence, depth, and activated-module badges.
-
-- frontend/src/QueryForm.jsx
-  Purpose: standalone query form behavior.
+- frontend/src/components/InspectorDrawer.jsx
+  Purpose: slide-over evidence, specialist-module, and BibTeX/metadata
+  inspector for the active message.
 
 - frontend/src/utils/research.js
   Purpose: report/export utilities.
-  Provides cleanKey(), BibTeX/APA formatting, and Markdown report export.
+  Provides cleanKey(), formatLevelShort(), formatNumericSummary(),
+  copyToClipboard(), formatBibTeX(), and exportMarkdownReport().
 
-- frontend/tests/query.test.js
-  Purpose: frontend query/helper tests.
+- frontend/tests/api.test.js / frontend/tests/research.test.js
+  Purpose: Node test-runner suites for frontend API client and research
+  formatting/export utilities.
 
-- frontend/package.json
-  Purpose: React/Vite scripts and frontend dependencies.
+- frontend/package.json / frontend/package-lock.json
+  Purpose: React/Vite scripts, lockfile, and frontend dependencies.
+
+- frontend/Dockerfile / frontend/.dockerignore
+  Purpose: Node 22 Alpine container build and Vite preview entrypoint for the UI.
 
 - frontend/vite.config.js
-  Purpose: Vite dev-server configuration and API proxy.
+  Purpose: Vite dev/preview server configuration and API proxy (/query, /api,
+  /health, /index).
 
 13) Tests
+- tests/conftest.py / tests/modules_helpers.py
+  Purpose: session-scoped embedding-model cache reuse and shared specialist
+  module test fixtures/assertions.
+
+- tests/data/sample_docs/
+  Purpose: test fixture PDFs and DOCX files.
+
 - tests/test_router.py
   Purpose: complexity classification, thresholds, confidence, and route activation.
 
 - tests/test_retrieval.py
   Purpose: depth-capped retrieval and filter behavior.
 
-- tests/test_indexing.py / test_tree_node.py / test_summarizer.py
-  Purpose: TreeNode structure, chunk/build behavior, clustering, and summarization.
+- tests/test_indexing.py / test_tree_node.py / test_summarizer.py / test_builder_wiring.py
+  Purpose: TreeNode structure, chunk/build behavior, builder-summarizer wiring,
+  clustering, and summarization.
 
 - tests/test_indexing_pipeline.py / test_batch_indexing.py
   Purpose: end-to-end and batched indexing behavior.
