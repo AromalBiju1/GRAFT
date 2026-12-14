@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import random
 import re
 import sys
@@ -67,6 +68,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, cast
 
 from benchmark import measure_latency, modules_fired_count, retrieval_precision_at_k
+from db.logger import init_db, log_query, update_accuracy
 from generation import synthesize
 from modules.base import BaseModule, ModuleResult
 from modules.contradiction_detection import ContradictionDetectionModule
@@ -78,6 +80,81 @@ from router import AVAILABLE_MODULES, route
 
 #: Default RNG seed. Recorded in the results file.
 DEFAULT_SEED = 42
+#: Maximum score on the 0-3 LLM judge scale.
+JUDGE_SCORE_MAX = 3.0
+
+logger = logging.getLogger(__name__)
+
+
+def _judge_score_to_accuracy_flag(score: int | float) -> str:
+    """Map a 0-3 LLM judge score to a query_logs accuracy_flag."""
+    normalized = float(score) / JUDGE_SCORE_MAX
+    if normalized >= 0.6:
+        return "correct"
+    if normalized <= 0.3:
+        return "incorrect"
+    return "unscored"
+
+
+def _safe_log_benchmark_query(
+    *,
+    query_text: str,
+    system: str,
+    latency_ms: float,
+    modules_fired: list[str],
+    retrieval_depth: str | None,
+) -> int | None:
+    """Persist a benchmark query row; warn and continue on DB errors."""
+    try:
+        init_db()
+        return log_query(
+            query_text=query_text,
+            system=system,
+            latency_ms=latency_ms,
+            modules_fired=modules_fired,
+            retrieval_depth=retrieval_depth,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Benchmark query logging failed (%s): %s: %s",
+            system,
+            type(exc).__name__,
+            exc,
+        )
+        return None
+
+
+def _safe_update_benchmark_accuracy(row_id: int | None, flag: str) -> None:
+    """Update accuracy_flag for a benchmark row; warn and continue on DB errors."""
+    if row_id is None:
+        return
+    try:
+        update_accuracy(row_id, flag)
+    except Exception as exc:
+        logger.warning(
+            "Benchmark accuracy update failed (row_id=%s): %s: %s",
+            row_id,
+            type(exc).__name__,
+            exc,
+        )
+
+
+def _judge_and_persist(
+    *,
+    query: str,
+    expected_answer: str,
+    answer: str,
+    judge_client: Any,
+    row_id: int | None,
+    log_to_db: bool,
+) -> tuple[Any, bool]:
+    """Run the LLM judge and update the logged row's accuracy_flag when scored."""
+    score, skipped = _judge_score_for_answer(query, expected_answer, answer, judge_client)
+    if log_to_db and not skipped and score is not None:
+        _safe_update_benchmark_accuracy(row_id, _judge_score_to_accuracy_flag(score))
+    return score, skipped
+
+
 #: k for retrieval precision.
 PRECISION_K = 5
 #: Chunks the GRAFT path asks the retriever for (matches ``POST /query``).
@@ -497,6 +574,7 @@ def run_benchmark(
     embedder: Embedder | None = None,
     retriever: Retriever | None = None,
     seed: int = DEFAULT_SEED,
+    log_to_db: bool = True,
     judge_client: Any = None,
     judge_llm: Any = None,
     llm_judge: Any = None,
@@ -554,14 +632,46 @@ def run_benchmark(
             graft_out, graft_ms = measure_latency(
                 run_graft, f"bench_{idx:04d}_graft", rec.query, embedder, retriever, registry
             )
+            graft_row_id = (
+                _safe_log_benchmark_query(
+                    query_text=rec.query,
+                    system="benchmark_graft",
+                    latency_ms=round(graft_ms, 3),
+                    modules_fired=list(graft_out["routing"]["activated_modules"]),
+                    retrieval_depth=str(graft_out["routing"]["retrieval_depth"]),
+                )
+                if log_to_db
+                else None
+            )
             base_out, base_ms = measure_latency(
                 lambda q=rec.query, i=idx: run_baseline(f"bench_{i:04d}_base", q, embedder(q))
             )
-            graft_score, graft_skipped = _judge_score_for_answer(
-                rec.query, rec.expected_answer, graft_out["answer"], resolved_judge_client
+            base_row_id = (
+                _safe_log_benchmark_query(
+                    query_text=rec.query,
+                    system="benchmark_baseline",
+                    latency_ms=round(base_ms, 3),
+                    modules_fired=[m["module"] for m in base_out["module_results"]],
+                    retrieval_depth=None,
+                )
+                if log_to_db
+                else None
             )
-            base_score, base_skipped = _judge_score_for_answer(
-                rec.query, rec.expected_answer, base_out["answer"], resolved_judge_client
+            graft_score, graft_skipped = _judge_and_persist(
+                query=rec.query,
+                expected_answer=rec.expected_answer,
+                answer=graft_out["answer"],
+                judge_client=resolved_judge_client,
+                row_id=graft_row_id,
+                log_to_db=log_to_db,
+            )
+            base_score, base_skipped = _judge_and_persist(
+                query=rec.query,
+                expected_answer=rec.expected_answer,
+                answer=base_out["answer"],
+                judge_client=resolved_judge_client,
+                row_id=base_row_id,
+                log_to_db=log_to_db,
             )
             _metric_aliases_store({}, graft_score, graft_skipped)
             graft_judge = {
@@ -642,6 +752,7 @@ def run_setup(
     *,
     embedder: Embedder | None = None,
     retriever: Retriever | None = None,
+    log_to_db: bool = True,
     judge_client: Any = None,
     judge_llm: Any = None,
     llm_judge: Any = None,
@@ -698,11 +809,24 @@ def run_setup(
             registry,
             setup,
         )
-        score, skipped = _judge_score_for_answer(
-            rec.query,
-            rec.expected_answer,
-            out["answer"],
-            resolved_judge_client,
+        row_id = (
+            _safe_log_benchmark_query(
+                query_text=rec.query,
+                system=f"benchmark_{setup.name}",
+                latency_ms=round(ms, 3),
+                modules_fired=[m["module"] for m in out["module_results"]],
+                retrieval_depth=str(out["routing"]["retrieval_depth"]),
+            )
+            if log_to_db
+            else None
+        )
+        score, skipped = _judge_and_persist(
+            query=rec.query,
+            expected_answer=rec.expected_answer,
+            answer=out["answer"],
+            judge_client=resolved_judge_client,
+            row_id=row_id,
+            log_to_db=log_to_db,
         )
         rows.append(
             {
@@ -762,6 +886,7 @@ def run_ablation(
     embedder: Embedder | None = None,
     retriever: Retriever | None = None,
     seed: int = DEFAULT_SEED,
+    log_to_db: bool = True,
     judge_client: Any = None,
     judge_llm: Any = None,
     llm_judge: Any = None,
@@ -813,6 +938,7 @@ def run_ablation(
             setup,
             embedder=embedder,
             retriever=retriever,
+            log_to_db=log_to_db,
             **_judge_kwargs,
         )
         for setup in setups
@@ -1001,6 +1127,11 @@ def main(
         help="run every ablation setup on the dataset instead of GRAFT vs baseline, "
         "and report each setup's metrics plus its delta vs normal GRAFT",
     )
+    parser.add_argument(
+        "--no-log",
+        action="store_true",
+        help="skip writing benchmark rows and accuracy flags to the analytics DB",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1022,6 +1153,7 @@ def main(
             embedder=embedder,
             retriever=retriever,
             seed=args.seed,
+            log_to_db=not args.no_log,
             **kwargs,
         )
         summary = format_ablation_summary(results)
@@ -1031,6 +1163,7 @@ def main(
             embedder=embedder,
             retriever=retriever,
             seed=args.seed,
+            log_to_db=not args.no_log,
             **kwargs,
         )
         summary = format_summary(results)

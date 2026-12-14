@@ -151,27 +151,41 @@ def update_accuracy(log_id: int, accuracy_flag: str | None) -> None:
             raise ValueError(f"No query_logs row found for id={log_id}")
 
 
+def build_system_where(system: str | None) -> tuple[str, tuple[Any, ...]]:
+    """Return a SQL predicate (without WHERE) and params for a system filter.
+
+    Supports exact matches (e.g. ``"graft"``) and trailing ``*`` prefix
+    wildcards (e.g. ``"benchmark_*"``). Returns ``("", ())`` when unfiltered.
+    """
+    if not system:
+        return "", ()
+    if system.endswith("*"):
+        prefix = system[:-1]
+        if not prefix:
+            return "", ()
+        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return "system LIKE ? ESCAPE '\\'", (f"{escaped}%",)
+    return "system = ?", (system,)
+
+
 def get_logs(system: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
     """Fetch logged rows, most recent first."""
     if limit <= 0:
         raise ValueError("limit must be a positive integer")
 
+    predicate, params = build_system_where(system)
+    where_sql = f"WHERE {predicate}" if predicate else ""
+
     with get_connection() as conn:
-        if system:
-            cursor = conn.execute(
-                """
-                SELECT * FROM query_logs
-                WHERE system = ?
-                ORDER BY timestamp DESC
-                LIMIT ?
-                """,
-                (system, limit),
-            )
-        else:
-            cursor = conn.execute(
-                "SELECT * FROM query_logs ORDER BY timestamp DESC LIMIT ?",
-                (limit,),
-            )
+        cursor = conn.execute(
+            f"""
+            SELECT * FROM query_logs
+            {where_sql}
+            ORDER BY timestamp DESC
+            LIMIT ?
+            """,
+            (*params, limit),
+        )
 
         rows: list[dict[str, Any]] = []
         for row in cursor.fetchall():

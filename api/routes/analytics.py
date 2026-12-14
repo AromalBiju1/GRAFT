@@ -25,6 +25,10 @@ import db.logger as db_logger
 
 router = APIRouter(prefix="/analytics", tags=["analytics"])
 
+_SYSTEM_PARAM_DESC = (
+    "Filter by system ('graft', 'baseline', 'benchmark_*', or 'all' for unfiltered)"
+)
+
 
 class AccuracyUpdateRequest(BaseModel):
     accuracy_flag: Literal["correct", "incorrect", "unscored"]
@@ -78,10 +82,7 @@ def _row_to_entry(row: dict[str, Any] | Any) -> dict[str, Any]:
 @router.get("/queries")
 def list_queries(
     limit: int = Query(default=50, ge=1, le=1000, description="Max rows to return"),
-    system: str = Query(
-        default="graft",
-        description="Filter by system ('graft', 'baseline', or 'all' for unfiltered)",
-    ),
+    system: str = Query(default="graft", description=_SYSTEM_PARAM_DESC),
 ) -> dict[str, Any]:
     """Return the most recently processed queries, newest first."""
     db_logger.init_db()
@@ -92,16 +93,18 @@ def list_queries(
 
 @router.get("/summary")
 def get_summary(
-    system: str = Query(
-        default="graft",
-        description="Filter by system ('graft', 'baseline', or 'all' for unfiltered)",
-    ),
+    system: str = Query(default="graft", description=_SYSTEM_PARAM_DESC),
 ) -> dict[str, Any]:
     """Return totals, average latency and per-module activation counts."""
     db_logger.init_db()
     sys_filter = _resolve_system_filter(system)
-    where_sql = "WHERE system = ?" if sys_filter is not None else ""
-    params: tuple[Any, ...] = (sys_filter,) if sys_filter is not None else ()
+    predicate, params = db_logger.build_system_where(sys_filter)
+    where_sql = f"WHERE {predicate}" if predicate else ""
+    mod_where = (
+        f"WHERE {predicate} AND modules_fired IS NOT NULL"
+        if predicate
+        else "WHERE modules_fired IS NOT NULL"
+    )
 
     with db_logger.get_connection() as conn:
         cursor = conn.execute(
@@ -112,11 +115,6 @@ def get_summary(
         total = int(agg["n"] or 0)
         avg_latency = float(agg["avg_latency"]) if agg["avg_latency"] is not None else 0.0
 
-        mod_where = (
-            "WHERE system = ? AND modules_fired IS NOT NULL"
-            if sys_filter is not None
-            else "WHERE modules_fired IS NOT NULL"
-        )
         cursor = conn.execute(
             f"SELECT modules_fired FROM query_logs {mod_where}",
             params,
@@ -139,10 +137,7 @@ def list_slow_queries(
         default=1000.0, ge=0.0, description="Return queries slower than this (ms)"
     ),
     limit: int = Query(default=100, ge=1, le=1000, description="Max rows to return"),
-    system: str = Query(
-        default="graft",
-        description="Filter by system ('graft', 'baseline', or 'all' for unfiltered)",
-    ),
+    system: str = Query(default="graft", description=_SYSTEM_PARAM_DESC),
 ) -> dict[str, Any]:
     """Return queries whose ``latency_ms`` exceeded ``threshold_ms``.
 
@@ -150,27 +145,23 @@ def list_slow_queries(
     """
     db_logger.init_db()
     sys_filter = _resolve_system_filter(system)
+    predicate, params = db_logger.build_system_where(sys_filter)
+    where_clause = (
+        f"{predicate} AND latency_ms IS NOT NULL AND latency_ms > ?"
+        if predicate
+        else "latency_ms IS NOT NULL AND latency_ms > ?"
+    )
+
     with db_logger.get_connection() as conn:
-        if sys_filter is not None:
-            cursor = conn.execute(
-                """
-                SELECT * FROM query_logs
-                WHERE system = ? AND latency_ms IS NOT NULL AND latency_ms > ?
-                ORDER BY timestamp DESC
-                LIMIT ?
-                """,
-                (sys_filter, threshold_ms, limit),
-            )
-        else:
-            cursor = conn.execute(
-                """
-                SELECT * FROM query_logs
-                WHERE latency_ms IS NOT NULL AND latency_ms > ?
-                ORDER BY timestamp DESC
-                LIMIT ?
-                """,
-                (threshold_ms, limit),
-            )
+        cursor = conn.execute(
+            f"""
+            SELECT * FROM query_logs
+            WHERE {where_clause}
+            ORDER BY timestamp DESC
+            LIMIT ?
+            """,
+            (*params, threshold_ms, limit),
+        )
         rows = [dict(r) for r in cursor.fetchall()]
     entries = [_row_to_entry(r) for r in rows]
     return {"queries": entries, "count": len(entries), "threshold_ms": threshold_ms}

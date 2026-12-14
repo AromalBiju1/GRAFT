@@ -200,3 +200,42 @@ class TestSystemFilteringAndAccuracy:
             ).status_code
             == 404
         )
+
+    def test_wildcard_benchmark_system_filter(self, seeded: TestClient) -> None:
+        db_logger.log_query(
+            query_text="Bench 1",
+            system="benchmark_graft",
+            latency_ms=1500.0,
+            modules_fired=["fact_lookup"],
+            retrieval_depth="1",
+            accuracy_flag="correct",
+        )
+        db_logger.log_query(
+            query_text="Bench 2",
+            system="benchmark_no_gating",
+            latency_ms=2200.0,
+            modules_fired=["multi_hop"],
+            retrieval_depth="2",
+            accuracy_flag="incorrect",
+        )
+
+        queries = seeded.get("/analytics/queries", params={"system": "benchmark_*"}).json()
+        assert queries["count"] == 2
+        assert {q["system"] for q in queries["queries"]} == {
+            "benchmark_graft",
+            "benchmark_no_gating",
+        }
+
+        summary = seeded.get("/analytics/summary", params={"system": "benchmark_*"}).json()
+        assert summary["total_queries"] == 2
+        assert summary["module_usage_counts"] == {"fact_lookup": 1, "multi_hop": 1}
+
+        slow = seeded.get(
+            "/analytics/slow", params={"threshold_ms": 1800.0, "system": "benchmark_*"}
+        ).json()
+        assert slow["count"] == 1
+        assert slow["queries"][0]["system"] == "benchmark_no_gating"
+
+        # Default graft view stays isolated from benchmark_* rows.
+        graft_only = seeded.get("/analytics/queries").json()
+        assert all(q["system"] == "graft" for q in graft_only["queries"])
