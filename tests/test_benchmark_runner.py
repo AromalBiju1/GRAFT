@@ -9,8 +9,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
 import baseline as baseline_module
+import db.logger as db_logger
+from api import main as api_main
 from benchmark.runner import (
     ABLATION_SETUPS,
     EXIT_DATASET_ERROR,
@@ -66,6 +69,15 @@ def write_jsonl(path: Path, rows: list[Any]) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+@pytest.fixture(autouse=True)
+def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Redirect SQLite logging during benchmark tests so repo DB stays clean."""
+    db_file = tmp_path / "test_logs.db"
+    monkeypatch.setattr(db_logger, "DB_PATH", db_file)
+    db_logger.init_db()
+    return db_file
 
 
 @pytest.fixture
@@ -842,3 +854,111 @@ class TestAblationCli:
         assert code == EXIT_DATASET_ERROR == 1
         assert f"{bad}:1:" in capsys.readouterr().err
         assert not out.exists()
+
+
+# --- analytics DB logging --------------------------------------------------- #
+class TestBenchmarkAnalyticsLogging:
+    def test_two_record_benchmark_logs_and_populates_flags(
+        self, two_query_dataset: Path, tmp_path: Path
+    ) -> None:
+        scores = iter(["3\nExact match", "1\nPartial", "0\nWrong", "2\nMostly right"])
+        out = tmp_path / "results.json"
+
+        code = main(
+            ["--dataset", str(two_query_dataset), "--output", str(out)],
+            embedder=fake_embedder,
+            retriever=fake_retriever,
+            judge_client=lambda _prompt: next(scores, "2"),
+        )
+        assert code == EXIT_OK
+
+        with TestClient(api_main.app) as client:
+            resp = client.get("/analytics/queries", params={"system": "benchmark_*"})
+            assert resp.status_code == 200
+            rows = resp.json()["queries"]
+            assert len(rows) == 4
+            assert {r["system"] for r in rows} == {"benchmark_graft", "benchmark_baseline"}
+            assert {r["accuracy_flag"] for r in rows} == {"correct", "unscored", "incorrect"}
+
+            # Production graft traffic remains separated from benchmark_* rows.
+            assert client.get("/analytics/queries").json()["count"] == 0
+
+            # Human correction surface (PATCH) updates a benchmark row cleanly.
+            target_id = rows[0]["id"]
+            patch = client.patch(
+                f"/analytics/queries/{target_id}/accuracy",
+                json={"accuracy_flag": "unscored"},
+            )
+            assert patch.status_code == 200
+            assert patch.json() == {"id": target_id, "accuracy_flag": "unscored"}
+
+    def test_ablation_logs_per_setup_system_names(
+        self, two_query_dataset: Path, tmp_path: Path
+    ) -> None:
+        out = tmp_path / "ablation.json"
+        code = main(
+            ["--dataset", str(two_query_dataset), "--output", str(out), "--ablation"],
+            embedder=fake_embedder,
+            retriever=fake_retriever,
+            judge_client=lambda _prompt: "3\nCorrect",
+        )
+        assert code == EXIT_OK
+
+        with TestClient(api_main.app) as client:
+            rows = client.get("/analytics/queries", params={"system": "benchmark_*"}).json()[
+                "queries"
+            ]
+            assert len(rows) == len(SETUP_NAMES) * 2
+            assert {r["system"] for r in rows} == {f"benchmark_{name}" for name in SETUP_NAMES}
+            assert all(r["accuracy_flag"] == "correct" for r in rows)
+
+    def test_no_log_flag_skips_db_writes(self, two_query_dataset: Path, tmp_path: Path) -> None:
+        out = tmp_path / "results.json"
+        code = main(
+            ["--dataset", str(two_query_dataset), "--output", str(out), "--no-log"],
+            embedder=fake_embedder,
+            retriever=fake_retriever,
+            judge_client=lambda _prompt: "3",
+        )
+        assert code == EXIT_OK
+        assert db_logger.get_logs() == []
+
+    def test_db_write_failure_warns_without_failing_run(
+        self,
+        two_query_dataset: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        def boom_log(*_args: Any, **_kwargs: Any) -> int:
+            raise RuntimeError("sqlite unavailable")
+
+        monkeypatch.setattr("benchmark.runner.log_query", boom_log)
+        rows = run_setup(
+            load_dataset(two_query_dataset),
+            get_setup("graft"),
+            embedder=fake_embedder,
+            retriever=fake_retriever,
+            judge_client=lambda _prompt: "3",
+        )
+        assert len(rows) == 2
+        assert "Benchmark query logging failed" in caplog.text
+
+    def test_db_accuracy_failure_warns_without_failing_run(
+        self,
+        two_query_dataset: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        def boom_update(*_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("accuracy write failed")
+
+        monkeypatch.setattr("benchmark.runner.update_accuracy", boom_update)
+        rows = run_setup(
+            load_dataset(two_query_dataset),
+            get_setup("graft"),
+            embedder=fake_embedder,
+            retriever=fake_retriever,
+            judge_client=lambda _prompt: "0",
+        )
+        assert len(rows) == 2
+        assert "Benchmark accuracy update failed" in caplog.text
