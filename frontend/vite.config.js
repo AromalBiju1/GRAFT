@@ -33,4 +33,8 @@ export default defineConfig({
     port: 3000,
     proxy,
   },
+  test: {
+    environment: "jsdom",
+    setupFiles: "./tests/setup.js",
+  },
 });

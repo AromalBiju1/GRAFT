@@ -9,6 +9,9 @@ services:
       UPLOAD_DIR: /app/data/uploads
       CHROMA_PATH: /app/data/chroma
       DB_PATH: /app/data/graft_logs.db
+      LLAMACPP_BASE_URL: http://host.docker.internal:8081/v1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "8000:8000"
     volumes:
