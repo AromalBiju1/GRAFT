@@ -2,6 +2,9 @@
 
 GRAFT reports two answer-quality measures side by side; never one alone.
 
+See [router evaluation](router-classifier.md) for group-disjoint classification metrics
+and the paired end-to-end comparison. Class accuracy and answer F1 measure different outcomes.
+
 ## Token-overlap F1 (`accuracy_f1`)
 
 Deterministic SQuAD-style F1 over lower-cased `\w+` tokens (multiset overlap).

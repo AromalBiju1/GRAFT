@@ -239,6 +239,11 @@ switching between the real model and the stub selects a different collection
 rather than raising a dimension-mismatch error. `GET /health` reports which
 embedder is live.
 
+### Optional trained router
+
+Rules remain the default. Set `ROUTER_USE_TRAINED=true` before starting the API to use the
+bundled classifier. See [training, benchmark results and limitations](docs/router-classifier.md).
+
 ## The query pipeline
 
 Start the API from the repository root:

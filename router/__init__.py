@@ -1,19 +1,26 @@
 """Router — query complexity classification + activation gating.
 
 Contract: docs/interfaces.md sections 4, 6, 7.
-Implements a cheap, dependency-free heuristic router so the pipeline is
-runnable without an LLM. Replace ``classify`` / ``route`` internals with a
-trained classifier when available; the public return shape stays the same.
-
+Rules are the default. Optional trained predictions share the same gating.
 Router thresholds are read from :mod:`config` to avoid magic numbers.
 """
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 from config import settings
+
+from .features import (
+    _CLAUSE_MARKERS,
+    _COMPOUND_OPERATION_COUNT,
+    _CONTRADICTION_HINTS,
+    _MULTI_HOP_HINTS,
+    _NUMERIC_HINTS,
+    _hint_fires,
+    validate_query,
+)
+from .trained import optional_model
 
 # Specialist module registry — single source of truth for activation names
 AVAILABLE_MODULES: tuple[str, ...] = (
@@ -47,107 +54,6 @@ _WEIGHT_PER_EXTRA_OP = 0.12
 CONFIDENCE_FLOOR = 0.7
 CONFIDENCE_CEILING = 1.0
 
-#: How many tokens before a hint match a negation word may sit and still veto
-#: the intent. 4 covers "not a real", "no actual" style connective padding.
-NEGATION_WINDOW_WORDS = 4
-
-#: Words that invert or cancel the claim being made about the hint.
-_WORD_NEGATION_RE = re.compile(
-    r"\b(?:not|no|never|without|except|isn'?t|aren'?t|wasn'?t|don'?t|doesn'?t"
-    r"|didn'?t|can'?t|cannot|won'?t|neither|nor)\b",
-    re.I,
-)
-
-#: Any word-like token (keeps contractions whole for the window scan).
-_WORD_TOKEN_RE = re.compile(r"[\w']+")
-
-
-_CLAUSE_BOUNDARY_RE = re.compile(
-    r"[;!?]|(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\betc)(?<!\bfig)\.\s+",
-    re.I,
-)
-
-
-def _is_negated(match: re.Match[str], query: str) -> bool:
-    """True when a negation word sits within the window before *match*.
-
-    Looks at the last :data:`NEGATION_WINDOW_WORDS` word tokens preceding the
-    match position within the same sentence/clause (splitting on ``;!?`` or
-    sentence-ending ``. ``, never on decimal points like ``1.5`` or ``v2.0``).
-    A negation in an earlier clause or outside that window has no veto:
-    "Do not compare A; instead compare B and C" is a genuine comparison request.
-    """
-    prefix = query[: match.start()]
-    parts = _CLAUSE_BOUNDARY_RE.split(prefix)
-    clause_prefix = parts[-1] if parts else prefix
-    window = _WORD_TOKEN_RE.findall(clause_prefix)[-NEGATION_WINDOW_WORDS:]
-    return bool(_WORD_NEGATION_RE.search(" ".join(window)))
-
-
-def _hint_fires(pattern: re.Pattern[str], query: str) -> bool:
-    """Whether *pattern* matches *query* with at least one non-negated hit."""
-    return any(not _is_negated(match, query) for match in pattern.finditer(query))
-
-
-# Intent hints. These use word *stems* followed by ``\w*`` rather than
-# ``\b<word>\b``: a bare ``\bconflict\b`` does not match "conflicts", which
-# silently prevented contradiction detection from ever activating on the most
-# natural phrasing. Stems keep singular, plural and inflected forms matched.
-#
-# Matching is negation-aware: a hint hit whose match is preceded within
-# :data:`NEGATION_WINDOW_WORDS` tokens of a negation word does not count as
-# intent (see :func:`_is_negated`), so "this is not a comparison" stops
-# inflating the tier the same way a real comparison does.
-_NUMERIC_HINTS = re.compile(
-    r"(\$?\d[\d,]*(?:\.\d+)?[%$€₹]?|\btables?\b|\bcolumns?\b|\bsums?\b|\baverages?\b|\btotals?\b)",
-    re.I,
-)
-_MULTI_HOP_HINTS = re.compile(
-    r"(\bcompar\w+|\bcontrast\w+|\bdifferences?\b|\brelationships?\b"
-    r"|\bacross\b|\bbetween\s+\S+(?:\s+\S+){0,3}\s+and\b|\bboth\b|\ball three\b|\bmultiple\b)",
-    re.I,
-)
-_CONTRADICTION_HINTS = re.compile(
-    r"(\bconflict\w*|\bcontradict\w*|\binconsist\w*|\bdisagree\w*|\bversus\b|\bvs\.?|\boutdat\w*|\bsupersed\w*|\bobsolet\w*)",
-    re.I,
-)
-
-# Clause boundaries: a query built from several of these is asking for several
-# things at once, which is what separates "moderate" from "complex". A trailing
-# "?" is deliberately excluded -- it terminates the query rather than adding a
-# request, and counting it made every single-question lookup look compound.
-_CLAUSE_MARKERS = (";", ",", " and ", " then ", " also ", " plus ", " as well as ")
-
-# Distinct reasoning operations. A query requesting two or more of these is
-# compound, e.g. "compare A and B and explain the differences" asks for a
-# comparison *and* an explanation. The patterns are deliberately disjoint: a
-# word like "difference" belongs to exactly one operation, otherwise the
-# operation count double-counts and short comparisons get over-rated.
-_OPERATION_HINTS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("compare", re.compile(r"\b(compare|contrast|differences?|versus|vs\.?|relationship)\b", re.I)),
-    (
-        "explain",
-        re.compile(
-            r"\b(explain|why|reason|describe|discuss|elaborate|summarize|summarise)\b", re.I
-        ),
-    ),
-    ("enumerate", re.compile(r"\b(list|all|each|enumerate|every|across|per)\b", re.I)),
-    (
-        "aggregate",
-        re.compile(
-            r"\b(sum|total|average|mean|median|maximum|minimum|calculate|compute|count)\b", re.I
-        ),
-    ),
-    (
-        "detect_conflict",
-        re.compile(
-            r"(\bconflict\w*|\bcontradict\w*|\binconsist\w*|\bdisagree\w*|\bmismatch\w*"
-            r"|\boutdat\w*|\bsupersed\w*|\bobsolet\w*)\b",
-            re.I,
-        ),
-    ),
-)
-
 
 @dataclass(slots=True)
 class RoutingDecision:
@@ -163,11 +69,6 @@ class RoutingDecision:
             "retrieval_depth": self.retrieval_depth,
             "activated_modules": list(self.activated_modules),
         }
-
-
-def _COMPOUND_OPERATION_COUNT(query: str) -> int:
-    """Number of distinct non-negated reasoning operations the query asks for."""
-    return sum(1 for _, pattern in _OPERATION_HINTS if _hint_fires(pattern, query))
 
 
 def complexity_score(query: str) -> float:
@@ -215,6 +116,16 @@ def complexity_score(query: str) -> float:
 
 
 def classify(query: str) -> tuple[str, float]:
+    """Use the configured classifier, with rules as the default and fallback."""
+    validate_query(query)
+    if settings.router_use_trained:
+        model = optional_model(settings.router_model_path)
+        if model is not None:
+            return model.predict(query)
+    return classify_rules(query)
+
+
+def classify_rules(query: str) -> tuple[str, float]:
     """Rule-based complexity classifier.
 
     Returns ``(label, confidence)``. Deterministic, no external calls.
@@ -267,7 +178,14 @@ def route(query: str, *, retrieval_depth_override: int | None = None) -> Routing
     ``retrieval_depth_override`` allows callers (e.g. evaluation harness)
     to force a depth for ablation without changing classifier logic.
     """
-    complexity, confidence = classify(query)
+    return make_decision(query, classify(query), retrieval_depth_override)
+
+
+def make_decision(
+    query: str, prediction: tuple[str, float], retrieval_depth_override: int | None = None
+) -> RoutingDecision:
+    """Apply shared gating to a classification, including benchmark predictions."""
+    complexity, confidence = prediction
 
     # Depth mapping: keep within 0..2 for the 3-level tree; deeper trees should
     # clamp or extend this mapping. This is the core of the gating contract --
