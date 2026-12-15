@@ -170,6 +170,14 @@ class TestSystemFilteringAndAccuracy:
         assert baseline_queries["count"] == 1
         assert baseline_queries["queries"][0]["query_text"] == "Baseline run"
 
+        # Default /analytics/slow also excludes baseline rows unless opted in.
+        slow_graft = seeded.get("/analytics/slow", params={"threshold_ms": 1000}).json()
+        assert slow_graft["count"] == 1
+        slow_all = seeded.get(
+            "/analytics/slow", params={"threshold_ms": 1000, "system": "all"}
+        ).json()
+        assert slow_all["count"] == 2
+
     def test_patch_accuracy_roundtrip_and_errors(self, seeded: TestClient) -> None:
         rows = seeded.get("/analytics/queries").json()["queries"]
         log_id = rows[0]["id"]
