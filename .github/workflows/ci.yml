@@ -23,7 +23,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -r requirements.txt
+          pip install -r requirements.txt "scikit-learn>=1.4,<2"
           pip install 'pytest>=8.0' 'pytest-asyncio>=0.23' 'pytest-cov>=5.0' ruff mypy
 
       - name: Report which embedder is in use
@@ -109,7 +109,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -r requirements.txt
+          pip install -r requirements.txt "scikit-learn>=1.4,<2"
           pip install "pytest>=8.0" "pytest-asyncio>=0.23" ruff
 
       - name: Lint and format check (Windows)

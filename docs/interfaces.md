@@ -242,6 +242,11 @@ The mapping is exported as `router.COMPLEXITY_TO_DEPTH`. A
 `retrieval_depth_override` keyword (or the request field) forces a depth for
 ablation without changing classification.
 
+With [trained routing](router-classifier.md) enabled, confidence is the winning
+uncalibrated probability. The default rules use threshold distance. Both produce the
+same four fields. Overrides affect only retrieval depth. The following thresholds
+apply to rules, including fallback.
+
 Thresholds live in `config.py` as `router_threshold_simple` (0.35) and
 `router_threshold_complex` (0.65); the score is `router.complexity_score`
 and the signal weights are named constants in the same module.

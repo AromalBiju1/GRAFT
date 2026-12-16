@@ -2,6 +2,9 @@
 
 - **Status:** Accepted
 
+The fixed thresholds remain the default and fallback. Issue #63 adds an
+[opt-in trained alternative](../router-classifier.md) for experiments.
+
 ## Context
 
 The router must decide how complex a question is so it can choose a retrieval depth and
