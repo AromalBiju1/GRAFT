@@ -873,11 +873,11 @@ exists and is unchanged for single-record writes.
 
 ## 16. Query Analytics (`api/routes/analytics.py`)
 
-Read-only endpoints over the query logs recorded by `db/logger.py`
-(`query_logs` table). Registered in `api/main.py` via `include_router`.
-Covered by `tests/test_analytics.py`.
+Read and accuracy-scoring endpoints over the query logs recorded by
+`db/logger.py` (`query_logs` table). Registered in `api/main.py` via
+`include_router`. Covered by `tests/test_analytics.py`.
 
-### `GET /analytics/queries?limit=50`
+### `GET /analytics/queries?limit=50&system=graft`
 
 Most recently processed queries, newest first.
 
@@ -886,6 +886,7 @@ Query params:
 | Param | Type | Default | Description |
 |---|---|---|---|
 | `limit` | integer | `50` | Max rows to return (`1`–`1000`) |
+| `system` | string | `"graft"` | Filter by system (`"graft"`, `"baseline"`, or `"all"` for unfiltered) |
 
 Response:
 
@@ -893,10 +894,13 @@ Response:
 {
   "queries": [
     {
+      "id": 1,
       "query_text": "What is GRAFT?",
+      "system": "graft",
       "latency_ms": 842.5,
       "modules_fired": ["fact_lookup"],
       "retrieval_depth": "0",
+      "accuracy_flag": "correct",
       "timestamp": "2026-02-10T12:00:00+00:00"
     }
   ],
@@ -907,15 +911,24 @@ Response:
 
 | Field | Type | Description |
 |---|---|---|
+| `id` | integer | Primary key of the `query_logs` row |
 | `query_text` | string | The question submitted |
+| `system` | string | System that answered (`"graft"`, `"baseline"`, etc.) |
 | `latency_ms` | number | Processing time in milliseconds |
 | `modules_fired` | array[string] | Reasoning modules activated |
 | `retrieval_depth` | string | Document-tree depth used |
+| `accuracy_flag` | string \| null | `"correct"`, `"incorrect"`, `"unscored"`, or `null` |
 | `timestamp` | string | ISO-8601 UTC time the query was processed |
 
-### `GET /analytics/summary`
+### `GET /analytics/summary?system=graft`
 
 System usage overview.
+
+Query params:
+
+| Param | Type | Default | Description |
+|---|---|---|---|
+| `system` | string | `"graft"` | Filter by system (`"graft"`, `"baseline"`, or `"all"` for unfiltered) |
 
 Response:
 
@@ -933,7 +946,7 @@ Response:
 | `avg_latency_ms` | number | Average query processing time in ms (`0.0` when empty) |
 | `module_usage_counts` | object | `module name → activation count` |
 
-### `GET /analytics/slow?threshold_ms=1000`
+### `GET /analytics/slow?threshold_ms=1000&limit=100&system=graft`
 
 Queries whose execution time exceeded the threshold, newest first.
 
@@ -943,6 +956,7 @@ Query params:
 |---|---|---|---|
 | `threshold_ms` | number | `1000` | Return queries with `latency_ms > threshold_ms` (`>= 0`) |
 | `limit` | integer | `100` | Max rows to return (`1`–`1000`) |
+| `system` | string | `"graft"` | Filter by system (`"graft"`, `"baseline"`, or `"all"` for unfiltered) |
 
 Response:
 
@@ -950,10 +964,13 @@ Response:
 {
   "queries": [
     {
+      "id": 2,
       "query_text": "Compare the two documents in detail",
+      "system": "graft",
       "latency_ms": 2500.0,
       "modules_fired": ["fact_lookup", "multi_hop"],
       "retrieval_depth": "2",
+      "accuracy_flag": null,
       "timestamp": "2026-02-10T12:05:00+00:00"
     }
   ],
@@ -963,6 +980,29 @@ Response:
 ```
 
 Entry shape is identical to `GET /analytics/queries`.
+
+### `PATCH /analytics/queries/{log_id}/accuracy`
+
+Record accuracy feedback for an existing logged query row.
+
+Request body:
+
+```json
+{
+  "accuracy_flag": "correct"
+}
+```
+
+`accuracy_flag` must be one of `"correct"`, `"incorrect"`, or `"unscored"` (`422` otherwise; `404` if `log_id` does not exist).
+
+Response (`200 OK`):
+
+```json
+{
+  "id": 1,
+  "accuracy_flag": "correct"
+}
+```
 
 ---
 
@@ -1067,3 +1107,7 @@ summarisation are documented under Section 13 (`RecursiveSummarizer`).
 Contract update **v1.9** — added Section 17 `POST /api/chat` SSE contract
 (`api/uploads.py`, delegating to `api.query_runner.execute_query` with
 `document_id` filtering).
+
+Contract update **v1.10** — updated Section 16 analytics contracts with
+`?system=` filtering (`graft` default, `all` unfiltered), row `id`/`system`/`accuracy_flag`
+fields, and `PATCH /analytics/queries/{log_id}/accuracy` (issue #77).
