@@ -76,7 +76,7 @@ from modules.fact_lookup import FactLookupModule
 from modules.multi_hop import MultiHopModule
 from modules.numeric_reasoning import NumericReasoningModule
 from retrieval import MAX_RETRIEVAL_DEPTH
-from router import AVAILABLE_MODULES, route
+from router import AVAILABLE_MODULES, RoutingDecision, route
 
 #: Default RNG seed. Recorded in the results file.
 DEFAULT_SEED = 42
@@ -465,6 +465,8 @@ def run_graft(
     retriever: Retriever,
     registry: dict[str, BaseModule],
     setup: AblationSetup | None = None,
+    *,
+    router_fn: Callable[..., RoutingDecision] = route,
 ) -> dict[str, Any]:
     """Answer a query with router-selected retrieval depth and specialist modules.
 
@@ -480,7 +482,7 @@ def run_graft(
     :class:`ValueError`. Errors from the supplied callbacks and modules propagate.
     """
     depth_override = None if setup is None else setup.retrieval_depth
-    decision = route(query, retrieval_depth_override=depth_override)
+    decision = router_fn(query, retrieval_depth_override=depth_override)
     activated = _setup_modules(setup, decision.activated_modules)
     retrieved = retriever(
         embedder(query),

@@ -38,6 +38,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+router-training = ["scikit-learn>=1.4,<2"]
 nli = [
   "transformers[torch]>=4.40,<5.0",
   "sentencepiece>=0.2",

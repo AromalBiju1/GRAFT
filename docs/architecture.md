@@ -49,6 +49,11 @@ summaries (level 1), and at the top is a single root summary (level 2). Shallow
 retrieval reads detail; deeper retrieval also reads the summaries, which helps with
 questions that span a whole document.
 
+## Optional classification
+
+The [trained router](router-classifier.md) can replace the default score-to-tier decision
+below. Both paths share depth mapping, specialist selection and the response schema.
+
 ## The router: the key idea
 
 The router (`router/__init__.py`) is what makes GRAFT adaptive. It makes two decisions

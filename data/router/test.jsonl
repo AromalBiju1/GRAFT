@@ -1,0 +1,150 @@
+{"query":"Whose key signs the nightly build?","domain":"computing","complexity":"simple","group_id":"test-0-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"In the migration note for clients still on SDK 19, what header does the gateway now require?","domain":"computing","complexity":"simple","group_id":"test-0-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Quote the definition of a cold miss.","domain":"computing","complexity":"simple","group_id":"test-0-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"No arithmetic please. Give the advertised throughput.","domain":"computing","complexity":"simple","group_id":"test-0-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Where does the cache put tombstones?","domain":"computing","complexity":"simple","group_id":"test-0-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which codec saves more bytes on this trace?","domain":"computing","complexity":"moderate","group_id":"test-1-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Infer the outage interval from the last heartbeat and recovery stamp.","domain":"computing","complexity":"moderate","group_id":"test-1-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"How far over quota is the snapshot?","domain":"computing","complexity":"moderate","group_id":"test-1-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Would the legacy payload pass the revised schema?","domain":"computing","complexity":"moderate","group_id":"test-1-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Distill the reasons for moving writes off the main thread.","domain":"computing","complexity":"moderate","group_id":"test-1-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Resolve the incompatible rollback guides.","domain":"computing","complexity":"complex","group_id":"test-2-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Trace the stale read through three services and identify which guarantee broke first.","domain":"computing","complexity":"complex","group_id":"test-2-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"The log says success but the ledger is empty. Use both traces to reconstruct events and locate the lost write.","domain":"computing","complexity":"complex","group_id":"test-2-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Price each storage tier at peak usage, then choose under the recovery constraint.","domain":"computing","complexity":"complex","group_id":"test-2-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Can both consistency claims hold after failover? Justify with the protocol and incident appendix.","domain":"computing","complexity":"complex","group_id":"test-2-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Where was cohort K recruited?","domain":"research","complexity":"simple","group_id":"test-3-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Give the citation for the attrition scale.","domain":"research","complexity":"simple","group_id":"test-3-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What counts as exposure in section 8?","domain":"research","complexity":"simple","group_id":"test-3-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Without comparing the trials, quote the primary endpoint from the amended protocol.","domain":"research","complexity":"simple","group_id":"test-3-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Who paid for fieldwork?","domain":"research","complexity":"simple","group_id":"test-3-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"How much did retention slip after week four?","domain":"research","complexity":"moderate","group_id":"test-4-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Do the confidence intervals overlap?","domain":"research","complexity":"moderate","group_id":"test-4-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What bias might the exclusion introduce?","domain":"research","complexity":"moderate","group_id":"test-4-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Condense the interview themes into one sentence.","domain":"research","complexity":"moderate","group_id":"test-4-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which sampling plan captured more villages per visit?","domain":"research","complexity":"moderate","group_id":"test-4-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Reconcile the two null findings with the positive pooled effect.","domain":"research","complexity":"complex","group_id":"test-5-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Rebuild each arm from the flow charts and check if exclusions explain the reported imbalance.","domain":"research","complexity":"complex","group_id":"test-5-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which conclusion survives both corrections? Show how the erratum changes the estimates.","domain":"research","complexity":"complex","group_id":"test-5-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Weigh the lab and field evidence, discount duplicated participants and reassess the hypothesis.","domain":"research","complexity":"complex","group_id":"test-5-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Audit the subgroup claim against the protocol, raw counts and appendix.","domain":"research","complexity":"complex","group_id":"test-5-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Name the bookrunner.","domain":"business","complexity":"simple","group_id":"test-6-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What currency is used in the consolidated statement of changes in equity for fiscal 2021?","domain":"business","complexity":"simple","group_id":"test-6-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Read off line 401.","domain":"business","complexity":"simple","group_id":"test-6-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Does the term sheet mention a lockup?","domain":"business","complexity":"simple","group_id":"test-6-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Find the stated total deposits.","domain":"business","complexity":"simple","group_id":"test-6-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What remains after deducting returns?","domain":"business","complexity":"moderate","group_id":"test-7-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which division has the thinner margin?","domain":"business","complexity":"moderate","group_id":"test-7-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Translate the invoice into yen at the posted rate.","domain":"business","complexity":"moderate","group_id":"test-7-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"How does churn relate to renewal incentives?","domain":"business","complexity":"moderate","group_id":"test-7-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Is the bid inside the approved range?","domain":"business","complexity":"moderate","group_id":"test-7-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Normalize earnings and rerank the bidders.","domain":"business","complexity":"complex","group_id":"test-8-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Reconcile the bank balance with cash flows and explain the residual.","domain":"business","complexity":"complex","group_id":"test-8-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"For each site infer fixed costs, then estimate the break-even volume under new rents.","domain":"business","complexity":"complex","group_id":"test-8-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which acquisition still pays off once overlapping sales and financing charges are removed?","domain":"business","complexity":"complex","group_id":"test-8-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Trace the restatement across three filings and determine who breached a covenant.","domain":"business","complexity":"complex","group_id":"test-8-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Who presided at the second convention?","domain":"history","complexity":"simple","group_id":"test-9-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Find the port named in dispatch 45.","domain":"history","complexity":"simple","group_id":"test-9-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"In the copy of the charter preserved by the provincial archive, which seal appears beside the signature?","domain":"history","complexity":"simple","group_id":"test-9-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"When did rationing cease?","domain":"history","complexity":"simple","group_id":"test-9-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Quote the opposition slogan.","domain":"history","complexity":"simple","group_id":"test-9-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"How many winters elapsed between the sieges?","domain":"history","complexity":"moderate","group_id":"test-10-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which faction gained seats?","domain":"history","complexity":"moderate","group_id":"test-10-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Outline the motives recorded in the diary.","domain":"history","complexity":"moderate","group_id":"test-10-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Where do the manifestos part ways on land reform?","domain":"history","complexity":"moderate","group_id":"test-10-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Connect the drought to grain prices using the chronicle.","domain":"history","complexity":"moderate","group_id":"test-10-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Resolve competing succession chronologies.","domain":"history","complexity":"complex","group_id":"test-11-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Map defections onto roll calls and infer when the coalition lost control.","domain":"history","complexity":"complex","group_id":"test-11-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Can the ambassador's account fit the travel times in both journals? Show the sequence.","domain":"history","complexity":"complex","group_id":"test-11-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Separate wartime from peacetime levies, adjust for inflation and identify the hardest hit province.","domain":"history","complexity":"complex","group_id":"test-11-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Reconstruct the disputed border using treaty revisions and later survey corrections.","domain":"history","complexity":"complex","group_id":"test-11-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Specify the alloy in drawing B7.","domain":"engineering","complexity":"simple","group_id":"test-12-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Where is strain measured?","domain":"engineering","complexity":"simple","group_id":"test-12-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What is the nominal lift on the third revision of the data sheet for the coastal project?","domain":"engineering","complexity":"simple","group_id":"test-12-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which symbol denotes flux?","domain":"engineering","complexity":"simple","group_id":"test-12-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Read the peak label without calculating a mean.","domain":"engineering","complexity":"simple","group_id":"test-12-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Derive the spring constant from the plot.","domain":"engineering","complexity":"moderate","group_id":"test-13-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Whose design loses less heat?","domain":"engineering","complexity":"moderate","group_id":"test-13-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"How many panels fit the roof area?","domain":"engineering","complexity":"moderate","group_id":"test-13-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Does the peak exceed the design allowance?","domain":"engineering","complexity":"moderate","group_id":"test-13-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Explain the bend in the stress curve.","domain":"engineering","complexity":"moderate","group_id":"test-13-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Resolve the mismatch in load ratings.","domain":"engineering","complexity":"complex","group_id":"test-14-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Correct for ambient drift, refit the slope and check the calibration certificate.","domain":"engineering","complexity":"complex","group_id":"test-14-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Determine which structure survives both wind cases after accounting for corrosion in the inspection notes.","domain":"engineering","complexity":"complex","group_id":"test-14-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Reconstruct the failure chain using sensor logs and reconcile it with the contractor report.","domain":"engineering","complexity":"complex","group_id":"test-14-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Size both alternatives for winter demand and justify the safer choice under the budget.","domain":"engineering","complexity":"complex","group_id":"test-14-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which office accepts appeals?","domain":"policy","complexity":"simple","group_id":"test-15-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Under clause 9.3 what is a resident?","domain":"policy","complexity":"simple","group_id":"test-15-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"State the date printed on the first page of the emergency order signed by the acting minister.","domain":"policy","complexity":"simple","group_id":"test-15-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Where is the conflict of interest form filed?","domain":"policy","complexity":"simple","group_id":"test-15-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Name the exempt category.","domain":"policy","complexity":"simple","group_id":"test-15-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"When does the notice period run out given the filing date?","domain":"policy","complexity":"moderate","group_id":"test-16-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which version covers contractors more broadly?","domain":"policy","complexity":"moderate","group_id":"test-16-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Would a weekend shift qualify under the definition?","domain":"policy","complexity":"moderate","group_id":"test-16-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Summarize the objections to the levy.","domain":"policy","complexity":"moderate","group_id":"test-16-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What changed in the consent language?","domain":"policy","complexity":"moderate","group_id":"test-16-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Untangle the competing jurisdiction claims.","domain":"policy","complexity":"complex","group_id":"test-17-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Apply the exceptions in sequence and determine whether the later ruling reverses eligibility.","domain":"policy","complexity":"complex","group_id":"test-17-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"The circular permits renewal while the act bars it. Resolve priority and identify who remains covered.","domain":"policy","complexity":"complex","group_id":"test-17-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Cross-reference the annexes, compute each deadline and flag impossible obligations.","domain":"policy","complexity":"complex","group_id":"test-17-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Assess liability under both regimes after reconstructing which terms were in force.","domain":"policy","complexity":"complex","group_id":"test-17-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What label denotes the placebo arm?","domain":"health","complexity":"simple","group_id":"test-18-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Copy the trial registry number.","domain":"health","complexity":"simple","group_id":"test-18-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which outcome does the abstract call exploratory?","domain":"health","complexity":"simple","group_id":"test-18-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"On the baseline characteristics page for adults who completed follow-up, what unit is used for height?","domain":"health","complexity":"simple","group_id":"test-18-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Name the screening instrument.","domain":"health","complexity":"simple","group_id":"test-18-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"How large is the absolute risk reduction?","domain":"health","complexity":"moderate","group_id":"test-19-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which arm lost fewer participants?","domain":"health","complexity":"moderate","group_id":"test-19-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What explains the shorter observation window according to the discussion?","domain":"health","complexity":"moderate","group_id":"test-19-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Combine the two clinic counts.","domain":"health","complexity":"moderate","group_id":"test-19-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"How well does the cohort match the stated age range?","domain":"health","complexity":"moderate","group_id":"test-19-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Reconcile inconsistent adverse event counts.","domain":"health","complexity":"complex","group_id":"test-20-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Pool the site denominators and reassess the headline rate after excluding repeat visits.","domain":"health","complexity":"complex","group_id":"test-20-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Trace the definition changes across protocols and explain whether they reverse the outcome ranking.","domain":"health","complexity":"complex","group_id":"test-20-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Separate screening from enrollment failures, then test the abstract's claim against both tables.","domain":"health","complexity":"complex","group_id":"test-20-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Explain why the registry and paper disagree after matching time points and populations.","domain":"health","complexity":"complex","group_id":"test-20-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which socket is marked J8?","domain":"manuals","complexity":"simple","group_id":"test-21-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What does a blinking amber ring mean?","domain":"manuals","complexity":"simple","group_id":"test-21-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Quote the warning beside the diagram for the optional outdoor cable supplied with revision C.","domain":"manuals","complexity":"simple","group_id":"test-21-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Where is the service tag?","domain":"manuals","complexity":"simple","group_id":"test-21-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Is a spacer included?","domain":"manuals","complexity":"simple","group_id":"test-21-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"How long will the supplied battery last at the stated draw?","domain":"manuals","complexity":"moderate","group_id":"test-22-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which adapter fits the clearance limit?","domain":"manuals","complexity":"moderate","group_id":"test-22-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What distinguishes pulse mode from continuous mode?","domain":"manuals","complexity":"moderate","group_id":"test-22-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Infer the reset sequence from the two panel notes.","domain":"manuals","complexity":"moderate","group_id":"test-22-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"How much slack does the recommended installation leave?","domain":"manuals","complexity":"moderate","group_id":"test-22-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Resolve the two incompatible wiring legends.","domain":"manuals","complexity":"complex","group_id":"test-23-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Match each firmware release to its hardware list, then find a supported upgrade path.","domain":"manuals","complexity":"complex","group_id":"test-23-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Estimate runtime under both duty cycles and select a pack meeting the weight cap.","domain":"manuals","complexity":"complex","group_id":"test-23-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Use the fault tree and maintenance log to reconstruct why the restart failed despite a green indicator.","domain":"manuals","complexity":"complex","group_id":"test-23-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Reconcile regional warranty exclusions with the receipt and determine remaining coverage.","domain":"manuals","complexity":"complex","group_id":"test-23-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Where does the shuttle stop?","domain":"general","complexity":"simple","group_id":"test-24-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What is exhibit 42 called?","domain":"general","complexity":"simple","group_id":"test-24-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Find the contact listed for visitors arriving outside the public opening hours on a bank holiday.","domain":"general","complexity":"simple","group_id":"test-24-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which trail has a blue marker?","domain":"general","complexity":"simple","group_id":"test-24-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Read the posted family fare.","domain":"general","complexity":"simple","group_id":"test-24-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Can I make the ferry after the last bus?","domain":"general","complexity":"moderate","group_id":"test-25-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"How many seats remain unreserved?","domain":"general","complexity":"moderate","group_id":"test-25-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which pass works out cheaper for four visits?","domain":"general","complexity":"moderate","group_id":"test-25-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Explain the seasonal closure from the park notes.","domain":"general","complexity":"moderate","group_id":"test-25-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What do the two itineraries have in common?","domain":"general","complexity":"moderate","group_id":"test-25-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Resolve conflicting opening calendars.","domain":"general","complexity":"complex","group_id":"test-26-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Build a step-free route using the closure bulletin and timetable and estimate total travel time.","domain":"general","complexity":"complex","group_id":"test-26-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Split the group by age, apply pass conditions and choose the cheapest admission plan.","domain":"general","complexity":"complex","group_id":"test-26-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which excursions remain after allowing for tide and transit restrictions? Rank by time ashore.","domain":"general","complexity":"complex","group_id":"test-26-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Reconstruct the lost parcel's route and explain the impossible scan order using both notices.","domain":"general","complexity":"complex","group_id":"test-26-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Who arranged the coda?","domain":"arts","complexity":"simple","group_id":"test-27-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which gallery holds accession 700?","domain":"arts","complexity":"simple","group_id":"test-27-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Name the pigment cited in the conservation note for the lower left corner of the original panel.","domain":"arts","complexity":"simple","group_id":"test-27-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"What key is marked on the score?","domain":"arts","complexity":"simple","group_id":"test-27-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Quote the dedication.","domain":"arts","complexity":"simple","group_id":"test-27-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"How much longer is the revival than the premiere?","domain":"arts","complexity":"moderate","group_id":"test-28-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Which motif links the portraits?","domain":"arts","complexity":"moderate","group_id":"test-28-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Where do the translations diverge?","domain":"arts","complexity":"moderate","group_id":"test-28-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Infer the missing movement's duration from the program.","domain":"arts","complexity":"moderate","group_id":"test-28-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"How does the critic explain the sparse staging?","domain":"arts","complexity":"moderate","group_id":"test-28-4","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Reconcile the contested attributions.","domain":"arts","complexity":"complex","group_id":"test-29-0","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Trace ownership through both catalogues and identify the gap that undermines the sale date.","domain":"arts","complexity":"complex","group_id":"test-29-1","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Restore the scene order from rehearsal notes and explain why it differs from the prompt book.","domain":"arts","complexity":"complex","group_id":"test-29-2","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Estimate each production's cost per seat after subsidies and rank them within venue limits.","domain":"arts","complexity":"complex","group_id":"test-29-3","source":"synthetic","annotation":"AI","variant":"original"}
+{"query":"Can both accounts of the premiere be true given the cast records and dated letters?","domain":"arts","complexity":"complex","group_id":"test-29-4","source":"synthetic","annotation":"AI","variant":"original"}

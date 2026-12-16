@@ -85,6 +85,9 @@ class Settings(BaseSettings):
     #: model every time.
     warmup_on_startup: bool = True
 
+    router_use_trained: bool = False
+    router_model_path: Path | None = None
+
     # Router thresholds
     default_retrieval_depth: int = 1
     router_threshold_simple: float = 0.35
