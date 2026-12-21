@@ -25,8 +25,6 @@ from db.logger import (
 )
 
 router = APIRouter(prefix="/api")
-# Legacy in-memory fallback used only when tests inject entries directly.
-FILES: dict[str, dict[str, Any]] = {}
 logger = logging.getLogger(__name__)
 _DEFAULT_MAX_UPLOAD_MB = settings.max_upload_mb
 MAX_UPLOAD_MB = _DEFAULT_MAX_UPLOAD_MB
@@ -76,16 +74,11 @@ def _public_record(rec: dict[str, Any]) -> dict[str, Any]:
 
 
 def _get_record(fid: str) -> dict[str, Any] | None:
-    if fid in FILES:
-        return FILES[fid]
     init_db()
     return get_upload(fid)
 
 
 def _set_status(fid: str, status: str, error: str | None = None) -> None:
-    if fid in FILES:
-        FILES[fid]["status"] = status
-        FILES[fid]["error"] = error
     init_db()
     update_upload_status(fid, status, error=error)
 
@@ -256,7 +249,7 @@ async def chat(req: ChatReq):
             for ev in evidence:
                 doc_id = ev.get("document_id") or ev.get("source")
                 if doc_id:
-                    rec = FILES.get(doc_id) or records_by_id.get(doc_id)
+                    rec = records_by_id.get(doc_id)
                     if rec:
                         ev["source"] = rec["name"]
 
