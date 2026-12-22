@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from generation import synthesize
 from modules.numeric_reasoning import NumericReasoningModule
 from tests.modules_helpers import assert_common_output, passage
 
@@ -18,16 +19,53 @@ class TestNumericReasoning:
         assert 1500.0 in result.result["numbers_found"]
         assert result.result["count"] >= 2
 
-    def test_sum_query_returns_sum(self) -> None:
-        result = NumericReasoningModule()(REQUEST_ID, "what is the total", NUMERIC_CONTEXT)
-        assert result.metadata["operation"] == "sum"
-        assert result.result["result"] == sum(result.result["numbers_found"])
+    @pytest.mark.parametrize("word", ["assume", "shown", "consumer", "address", "meaning"])
+    def test_no_standalone_keyword(self, word: str) -> None:
+        result = NumericReasoningModule()(REQUEST_ID, f"What is {word}?", NUMERIC_CONTEXT)
+        assert result.metadata["operation"] == "extract"
+        assert "operands_source" not in result.result
 
-    def test_average_query_returns_mean(self) -> None:
-        result = NumericReasoningModule()(REQUEST_ID, "what is the average", NUMERIC_CONTEXT)
-        assert result.metadata["operation"] == "average"
-        numbers = result.result["numbers_found"]
-        assert result.result["result"] == pytest.approx(sum(numbers) / len(numbers))
+    @pytest.mark.parametrize(
+        ("keyword", "operation", "expected"),
+        [
+            ("SUM", "sum", 18),
+            ("total", "sum", 18),
+            ("add", "sum", 18),
+            ("average", "average", 6),
+            ("mean", "average", 6),
+            ("difference", "difference", -5),
+            ("subtract", "difference", -5),
+            ("compare", "difference", -5),
+        ],
+    )
+    def test_query_operands(self, keyword: str, operation: str, expected: int) -> None:
+        query = f"{keyword}: 3, 8 and 7?"
+        result = NumericReasoningModule()(REQUEST_ID, query, NUMERIC_CONTEXT)
+        assert result.metadata["operation"] == operation
+        assert result.result["result"] == expected
+        assert result.result["operands"] == ([3, 8] if operation == "difference" else [3, 8, 7])
+        assert result.result["operands_source"] == "query"
+        assert result.confidence == 0.85
+
+    @pytest.mark.parametrize(
+        ("operation", "expected"), [("sum", 3223), ("average", 1611.5), ("difference", -823)]
+    )
+    @pytest.mark.parametrize("suffix", ["", " 99"])
+    def test_context_fallback(self, operation: str, expected: float, suffix: str) -> None:
+        query = operation + suffix
+        result = NumericReasoningModule()(REQUEST_ID, query, NUMERIC_CONTEXT)
+        assert result.metadata["operation"] == operation
+        assert result.result["operands"] == [1200, 2023]
+        assert result.result["operands_source"] == "context_first2"
+        assert result.result["result"] == expected
+        assert result.confidence == 0
+        answer = synthesize(REQUEST_ID, query, NUMERIC_CONTEXT, [result])
+        assert answer["answer"] == NUMERIC_CONTEXT[0]["text"]
+
+    def test_partial_inputs_are_not_combined(self) -> None:
+        result = NumericReasoningModule()(REQUEST_ID, "add 7", [passage("a", "9", 0.9)])
+        assert result.metadata["operation"] == "extract"
+        assert "operands_source" not in result.result
 
     def test_difference_query_returns_subtraction(self) -> None:
         context = [passage("a", "Revenue was 1200 and costs were 900.", 0.9)]
@@ -48,10 +86,10 @@ class TestNumericReasoning:
         result = NumericReasoningModule()(REQUEST_ID, "total", NUMERIC_CONTEXT).result
         assert {"numbers_found", "count", "result"} <= set(result)
 
-    def test_computed_operations_have_high_confidence(self) -> None:
-        for query in ("sum", "total", "average"):
-            result = NumericReasoningModule()(REQUEST_ID, query, NUMERIC_CONTEXT)
-            assert result.confidence >= 0.8, query
+    def test_query_without_context(self) -> None:
+        result = NumericReasoningModule()(REQUEST_ID, "total 1,200 and 3", [])
+        assert result.result["result"] == 1203
+        assert result.result["operands_source"] == "query"
 
     def test_numbers_with_thousands_separators_are_parsed(self) -> None:
         context = [passage("a", "The total was 1,200 and the other was 1,500.", 0.9)]
