@@ -203,7 +203,9 @@ class BuildTreeLayersTests(unittest.TestCase):
         for method in ("gmm", "kmeans"):
             with self.subTest(method=method):
                 summarizer = RecursiveSummarizer(
-                    make_llm(), min_cluster_size=3, cluster_method=method  # type: ignore[arg-type]
+                    make_llm(),
+                    min_cluster_size=3,
+                    cluster_method=method,  # type: ignore[arg-type]
                 )
                 leaves = make_separable_leaves()
                 nodes = summarizer.build_tree_layers(leaves)

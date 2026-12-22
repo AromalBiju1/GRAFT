@@ -24,9 +24,7 @@ def count_tokens(text: str) -> int:
 def _boundaries(text: str) -> tuple[list[int], set[int]]:
     """Return sentence ends and preferred paragraph ends as source offsets."""
     paragraphs = {match.end() for match in re.finditer(r"\n\s*\n\s*", text)}
-    sentences = {
-        match.end() for match in re.finditer(r'''[.!?]["'\u201d\u2019)]*\s+''', text)
-    }
+    sentences = {match.end() for match in re.finditer(r"""[.!?]["'\u201d\u2019)]*\s+""", text)}
     return sorted(sentences | paragraphs | {len(text)}), paragraphs | {len(text)}
 
 
@@ -61,7 +59,7 @@ def chunk_text(
     while next_unit < len(ends):
         fitting: list[int] = []
         for unit in range(next_unit, len(ends)):
-            if count_tokens(text[start:ends[unit]].strip()) > chunk_size:
+            if count_tokens(text[start : ends[unit]].strip()) > chunk_size:
                 break
             fitting.append(unit)
         if fitting:
@@ -74,13 +72,15 @@ def chunk_text(
         end = ends[last]
         value = text[start:end].strip()
         index = len(chunks)
-        chunks.append({
-            "chunk_id": hashlib.sha256(f"{document_id}:{index}".encode()).hexdigest(),
-            "document_id": document_id,
-            "text": value,
-            "chunk_index": index,
-            "token_count": count_tokens(value),
-        })
+        chunks.append(
+            {
+                "chunk_id": hashlib.sha256(f"{document_id}:{index}".encode()).hexdigest(),
+                "document_id": document_id,
+                "text": value,
+                "chunk_index": index,
+                "token_count": count_tokens(value),
+            }
+        )
         next_unit = last + 1
         if next_unit == len(ends):
             break
@@ -93,7 +93,7 @@ def chunk_text(
                 if boundary <= start:
                     break
                 suffix_size = count_tokens(text[boundary:end].strip())
-                if count_tokens(text[boundary:ends[next_unit]].strip()) <= chunk_size:
+                if count_tokens(text[boundary : ends[next_unit]].strip()) <= chunk_size:
                     candidates.append(boundary)
                 if suffix_size >= overlap:
                     break

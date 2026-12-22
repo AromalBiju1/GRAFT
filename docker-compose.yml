@@ -1,0 +1,35 @@
+services:
+  backend:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      API_HOST: 0.0.0.0
+      UPLOAD_DIR: /app/data/uploads
+      CHROMA_PATH: /app/data/chroma
+      DB_PATH: /app/data/graft_logs.db
+      LLAMACPP_BASE_URL: http://host.docker.internal:8081/v1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8000:8000"
+    volumes:
+      - graft_data:/app/data
+      - hf_cache:/home/appuser/.cache/huggingface
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    environment:
+      BACKEND_URL: http://backend:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  graft_data:
+  hf_cache:

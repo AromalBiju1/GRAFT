@@ -15,9 +15,9 @@ this file just points Copilot at what matters most for this specific codebase.
 
 ### 2. Interface Contracts
 This project has multiple independently-owned modules that must interoperate:
-`indexing/`, `router/`, `modules/fact_lookup/`, `modules/multi_hop/`,
+`indexing/`, `retrieval/`, `router/`, `modules/fact_lookup/`, `modules/multi_hop/`,
 `modules/numeric_reasoning/`, `modules/contradiction_detection/`, `generation/`,
-and `baseline/`.
+`baseline/`, `api/`, `db/`, and `tree_store/`.
 
 - If a PR changes a function signature, return type, or data shape (e.g. what the
   router passes to a specialist module, or what a module returns to generation),
@@ -60,6 +60,10 @@ and `baseline/`.
 - Flag missing docstrings on public functions/classes in `indexing/`, `router/`,
   and `modules/` — these are the core architecture and need to be understandable
   by teammates outside the owning module.
+- CI enforces `ruff check .`, `mypy .` (with `check_untyped_defs = true` and
+  `warn_return_any = true`), and `pytest --cov` (minimum coverage configured in
+  `pyproject.toml`). Flag broad `# type: ignore` comments without an error code
+  or type suppressions that hide genuine type mismatches instead of fixing them.
 
 ## What Not to Flag
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import threading
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -63,10 +64,11 @@ class ChromaVectorStore:
         record_id, document, vector, record_metadata = self._prepare_record(
             chunk_id, document_id, text, embedding, metadata
         )
+        embeddings: list[Sequence[float] | Sequence[int]] = [vector]
         self._collection.upsert(
             ids=[record_id],
             documents=[document],
-            embeddings=[vector],
+            embeddings=embeddings,
             metadatas=[record_metadata],
         )
 
@@ -94,10 +96,11 @@ class ChromaVectorStore:
         ]
         if not prepared:
             return
+        embeddings: list[Sequence[float] | Sequence[int]] = [p[2] for p in prepared]
         self._collection.upsert(
             ids=[p[0] for p in prepared],
             documents=[p[1] for p in prepared],
-            embeddings=[p[2] for p in prepared],
+            embeddings=embeddings,
             metadatas=[p[3] for p in prepared],
         )
 
@@ -171,8 +174,18 @@ class ChromaVectorStore:
         if self._closed:
             return
         self._closed = True
-        del self._collection
-        self._client.close()
+        with suppress(AttributeError):
+            del self._collection
+        try:
+            close_fn = getattr(self._client, "close", None)
+            if callable(close_fn):
+                close_fn()
+        finally:
+            with suppress(AttributeError):
+                del self._client
+            # Break internal SQLite/HNSW reference cycles promptly so Windows
+            # releases file locks before TemporaryDirectory teardown runs.
+            gc.collect()
 
     @classmethod
     def shared(
@@ -231,8 +244,7 @@ class ChromaVectorStore:
         if not embedding:
             raise ValueError("embedding must not be empty")
         if any(
-            isinstance(value, bool) or not isinstance(value, (int, float))
-            for value in embedding
+            isinstance(value, bool) or not isinstance(value, (int, float)) for value in embedding
         ):
             raise TypeError("embedding must contain only numbers")
         return [float(value) for value in embedding]

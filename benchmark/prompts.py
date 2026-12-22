@@ -6,11 +6,13 @@ reviewable home and tests can import it directly.
 
 from __future__ import annotations
 
+from typing import Any
+
 
 class JudgePrompt(str):
     """A ``str`` subclass whose ``format`` accepts common field aliases."""
 
-    def format(self, *args, **kwargs):  # type: ignore[override]
+    def format(self, *args: object, **kwargs: Any) -> str:
         normalized: dict[str, object] = dict(kwargs)
 
         def pick(*names: str, default: object = "") -> object:

@@ -148,3 +148,102 @@ class TestSlowQueries:
         required = {"query_text", "latency_ms", "modules_fired", "retrieval_depth", "timestamp"}
         for entry in queries:
             assert required <= set(entry)
+
+
+class TestSystemFilteringAndAccuracy:
+    def test_baseline_rows_do_not_pollute_default_graft_metrics(self, seeded: TestClient) -> None:
+        db_logger.log_query(
+            query_text="Baseline run",
+            system="baseline",
+            latency_ms=9999.0,
+            modules_fired=["fact_lookup", "multi_hop", "numeric_reasoning"],
+            retrieval_depth="2",
+        )
+        summary = seeded.get("/analytics/summary").json()
+        assert summary["total_queries"] == 2
+        assert summary["avg_latency_ms"] == pytest.approx(1350.0)
+
+        all_summary = seeded.get("/analytics/summary", params={"system": "all"}).json()
+        assert all_summary["total_queries"] == 3
+
+        baseline_queries = seeded.get("/analytics/queries", params={"system": "baseline"}).json()
+        assert baseline_queries["count"] == 1
+        assert baseline_queries["queries"][0]["query_text"] == "Baseline run"
+
+        # Default /analytics/slow also excludes baseline rows unless opted in.
+        slow_graft = seeded.get("/analytics/slow", params={"threshold_ms": 1000}).json()
+        assert slow_graft["count"] == 1
+        slow_all = seeded.get(
+            "/analytics/slow", params={"threshold_ms": 1000, "system": "all"}
+        ).json()
+        assert slow_all["count"] == 2
+
+    def test_patch_accuracy_roundtrip_and_errors(self, seeded: TestClient) -> None:
+        rows = seeded.get("/analytics/queries").json()["queries"]
+        log_id = rows[0]["id"]
+        assert isinstance(log_id, int)
+
+        resp = seeded.patch(
+            f"/analytics/queries/{log_id}/accuracy",
+            json={"accuracy_flag": "correct"},
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"id": log_id, "accuracy_flag": "correct"}
+
+        updated = seeded.get("/analytics/queries").json()["queries"]
+        match = next(q for q in updated if q["id"] == log_id)
+        assert match["accuracy_flag"] == "correct"
+
+        assert (
+            seeded.patch(
+                f"/analytics/queries/{log_id}/accuracy",
+                json={"accuracy_flag": "bogus"},
+            ).status_code
+            == 422
+        )
+        assert (
+            seeded.patch(
+                "/analytics/queries/999999/accuracy",
+                json={"accuracy_flag": "incorrect"},
+            ).status_code
+            == 404
+        )
+
+    def test_wildcard_benchmark_system_filter(self, seeded: TestClient) -> None:
+        db_logger.log_query(
+            query_text="Bench 1",
+            system="benchmark_graft",
+            latency_ms=1500.0,
+            modules_fired=["fact_lookup"],
+            retrieval_depth="1",
+            accuracy_flag="correct",
+        )
+        db_logger.log_query(
+            query_text="Bench 2",
+            system="benchmark_no_gating",
+            latency_ms=2200.0,
+            modules_fired=["multi_hop"],
+            retrieval_depth="2",
+            accuracy_flag="incorrect",
+        )
+
+        queries = seeded.get("/analytics/queries", params={"system": "benchmark_*"}).json()
+        assert queries["count"] == 2
+        assert {q["system"] for q in queries["queries"]} == {
+            "benchmark_graft",
+            "benchmark_no_gating",
+        }
+
+        summary = seeded.get("/analytics/summary", params={"system": "benchmark_*"}).json()
+        assert summary["total_queries"] == 2
+        assert summary["module_usage_counts"] == {"fact_lookup": 1, "multi_hop": 1}
+
+        slow = seeded.get(
+            "/analytics/slow", params={"threshold_ms": 1800.0, "system": "benchmark_*"}
+        ).json()
+        assert slow["count"] == 1
+        assert slow["queries"][0]["system"] == "benchmark_no_gating"
+
+        # Default graft view stays isolated from benchmark_* rows.
+        graft_only = seeded.get("/analytics/queries").json()
+        assert all(q["system"] == "graft" for q in graft_only["queries"])

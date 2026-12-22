@@ -12,13 +12,28 @@ Two optimisations are covered here:
 
 from __future__ import annotations
 
+import gc
 import tempfile
+import time
 import unittest
 
 from indexing.builder import _embed_many, build_tree_from_chunks
 from indexing.store import persist_tree_nodes
 from indexing.tree_node import TreeNode
 from vector_store import ChromaVectorStore
+
+
+def _cleanup_temp_dir(temp_directory: tempfile.TemporaryDirectory[str]) -> None:
+    """Clean up a TemporaryDirectory, retrying brief Windows Chroma locks."""
+    gc.collect()
+    for attempt in range(20):
+        try:
+            temp_directory.cleanup()
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
 
 
 def _chunk(index: int, text: str = "some passage text") -> dict:
@@ -123,7 +138,7 @@ class InsertManyTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.store.close()
-        self.temp_directory.cleanup()
+        _cleanup_temp_dir(self.temp_directory)
 
     @staticmethod
     def _record(index: int) -> dict:
@@ -187,7 +202,7 @@ class PersistTreeNodesTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.store.close()
-        self.temp_directory.cleanup()
+        _cleanup_temp_dir(self.temp_directory)
 
     @staticmethod
     def _nodes(count: int) -> list[TreeNode]:

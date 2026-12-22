@@ -29,6 +29,7 @@ class QueryResponse(BaseModel):
     answer: str
     evidence: list[EvidenceItem] = Field(default_factory=list)
     routing: dict[str, Any] | None = None
+    module_results: list[dict[str, Any]] = Field(default_factory=list)
     latency_ms: float | None = None
 
 
@@ -49,6 +50,7 @@ class HealthResponse(BaseModel):
     llm_available: bool = False
     llm_used: bool = False
     llm_provider: str | None = None
+    max_upload_mb: int = 100
 
 
 class ErrorResponse(BaseModel):

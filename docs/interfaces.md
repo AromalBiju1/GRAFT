@@ -242,6 +242,11 @@ The mapping is exported as `router.COMPLEXITY_TO_DEPTH`. A
 `retrieval_depth_override` keyword (or the request field) forces a depth for
 ablation without changing classification.
 
+With [trained routing](router-classifier.md) enabled, confidence is the winning
+uncalibrated probability. The default rules use threshold distance. Both produce the
+same four fields. Overrides affect only retrieval depth. The following thresholds
+apply to rules, including fallback.
+
 Thresholds live in `config.py` as `router_threshold_simple` (0.35) and
 `router_threshold_complex` (0.65); the score is `router.complexity_score`
 and the signal weights are named constants in the same module.
@@ -463,15 +468,30 @@ query, the first five retrieval hits' `text` fields (retrieval already sorts by
 score), and normalised module results as sorted, indented JSON. All original
 evidence remains in the response, including hits beyond the prompt's five-hit limit.
 
-Install `pip install -e ".[llm]"` for optional provider SDKs. Explicitly call
+Install `pip install -e ".[llm]"` for the Gemini/OpenAI SDKs. Explicitly call
 `generation.create_llm_client()` and pass its result as `llm_client` to select
-`settings.llm_provider`. Gemini uses `settings.gemini_api_key` and
-`settings.gemini_model`; OpenAI uses `settings.openai_api_key` and
-`settings.openai_model`. SDK imports and client construction occur only inside
-the factory. Missing keys/dependencies and provider failures raise clear errors;
-they do not silently switch to deterministic answers. `local` requires an
-injected adapter returning text; this repository has no local model loader.
-The API and benchmark callers continue using the deterministic default.
+`settings.llm_provider`:
+
+| Provider | Settings |
+|---|---|
+| `gemini` | `GEMINI_API_KEY`, `GEMINI_MODEL` |
+| `openai` | `OPENAI_API_KEY`, `OPENAI_MODEL` |
+| `groq` | `GROQ_API_KEY`, `GROQ_MODEL` (default `openai/gpt-oss-120b`), `GROQ_BASE_URL` |
+| `ollama` | `OLLAMA_BASE_URL` (default `http://127.0.0.1:11434/v1`), `OLLAMA_MODEL` (default `llama3.2:3b`); no key |
+| `llamacpp` | `LLAMACPP_BASE_URL` (default `http://127.0.0.1:8081/v1`), `LLAMACPP_MODEL` (default `graft-local`); no key |
+| `local` | requires an injected adapter returning text |
+
+Groq, Ollama, and llama.cpp share an OpenAI-compatible HTTP client implemented
+with `httpx`, so they need no extra package. `llama.cpp`, `llama-cpp`, and
+`llama_cpp` are accepted aliases for `llamacpp`. `LLM_TIMEOUT_SECONDS` (default
+120) bounds each HTTP request. The local llama.cpp server loads a GGUF file;
+`LLAMACPP_MODEL_PATH` tells the dev launcher where it is, while
+`LLAMACPP_MODEL` is the model name/alias sent in requests. SDK imports and
+client construction occur only inside the factory. Missing keys/dependencies
+and provider failures raise clear errors; they do not silently switch to
+deterministic answers.
+The API builds this client when `LLM_ENABLED=true`; the benchmark uses the
+deterministic default unless an `llm_client` is passed explicitly.
 
 LLM answer wording changes token-overlap F1. Runs using LLM synthesis should
 record the provider/model and should not be compared directly with pre-LLM F1
@@ -854,71 +874,15 @@ exists and is unchanged for single-record writes.
                                v
                            Frontend
 
-
-                           
-## Embedding & Clustering (`indexing/embed_cluster.py`)
-
-Takes leaf `TreeNode` chunks, embeds them, and groups semantically similar
-chunks for recursive summarization (Issue #15).
-
-### Data shapes
-
-```python
-@dataclass
-class ClusterGroup:
-    cluster_id: int        # contiguous, starting at 0
-    node_ids: List[str]    # references to TreeNode.node_id
-
-@dataclass
-class ClusterResult:
-    clusters: List[ClusterGroup]
-    embeddings: Dict[str, List[float]]  # node_id -> embedding vector
-```
-
-| Field | Type | Notes |
-|---|---|---|
-| `ClusterGroup.cluster_id` | `int` | Unique within one `ClusterResult`; ids are contiguous from 0. |
-| `ClusterGroup.node_ids` | `List[str]` | Non-empty. Every input node appears in exactly one cluster. |
-| `ClusterResult.clusters` | `List[ClusterGroup]` | Empty list only when the input is empty. |
-| `ClusterResult.embeddings` | `Dict[str, List[float]]` | One entry per input node. 384 floats for `all-MiniLM-L6-v2` (L2-normalized). |
-
-### `EmbedClusterManager`
-
-```python
-EmbedClusterManager(
-    model_name: str = "all-MiniLM-L6-v2",
-    min_cluster_size: int = 4,
-    algorithm: str = "gmm",      # "gmm" | "kmeans"
-    random_state: int = 42,
-    batch_size: int = 32,
-    encoder: Optional[Any] = None,  # inject a custom encoder (tests)
-)
-```
-
-| Method | Input | Output | Behavior |
-|---|---|---|---|
-| `generate_embeddings(nodes)` | `List[TreeNode]` (needs `node_id`, `text`) | same nodes | Sets `node.embedding` (list of floats) on every node. |
-| `cluster_nodes(nodes)` | `List[TreeNode]` | `List[ClusterGroup]` | Embeds any node missing an embedding, then clusters. |
-| `run(nodes)` | `List[TreeNode]` | `ClusterResult` | Embedding + clustering in one pass. |
-
-### Cluster count and edge cases
-
-- `K = max(1, N // min_cluster_size)`, where `N` is the number of chunks.
-- `N < min_cluster_size` (so `K == 1`) returns a single cluster holding all nodes.
-- Empty input returns an empty result; no error is raised.
-- GMM uses diagonal covariance; if it fails to fit, it falls back to K-Means. If clustering fails entirely, all nodes go into a single cluster.
-- GMM can leave a component empty; empty clusters are dropped, so the number of returned clusters may be less than `K`.
-- A node with a missing/empty `node_id` or `text=None` raises `ValueError`.
-
 ---
 
 ## 16. Query Analytics (`api/routes/analytics.py`)
 
-Read-only endpoints over the query logs recorded by `db/logger.py`
-(`query_logs` table). Registered in `api/main.py` via `include_router`.
-Covered by `tests/test_analytics.py`.
+Read and accuracy-scoring endpoints over the query logs recorded by
+`db/logger.py` (`query_logs` table). Registered in `api/main.py` via
+`include_router`. Covered by `tests/test_analytics.py`.
 
-### `GET /analytics/queries?limit=50`
+### `GET /analytics/queries?limit=50&system=graft`
 
 Most recently processed queries, newest first.
 
@@ -927,6 +891,7 @@ Query params:
 | Param | Type | Default | Description |
 |---|---|---|---|
 | `limit` | integer | `50` | Max rows to return (`1`–`1000`) |
+| `system` | string | `"graft"` | Filter by system (`"graft"`, `"baseline"`, or `"all"` for unfiltered) |
 
 Response:
 
@@ -934,10 +899,13 @@ Response:
 {
   "queries": [
     {
+      "id": 1,
       "query_text": "What is GRAFT?",
+      "system": "graft",
       "latency_ms": 842.5,
       "modules_fired": ["fact_lookup"],
       "retrieval_depth": "0",
+      "accuracy_flag": "correct",
       "timestamp": "2026-02-10T12:00:00+00:00"
     }
   ],
@@ -948,15 +916,24 @@ Response:
 
 | Field | Type | Description |
 |---|---|---|
+| `id` | integer | Primary key of the `query_logs` row |
 | `query_text` | string | The question submitted |
+| `system` | string | System that answered (`"graft"`, `"baseline"`, etc.) |
 | `latency_ms` | number | Processing time in milliseconds |
 | `modules_fired` | array[string] | Reasoning modules activated |
 | `retrieval_depth` | string | Document-tree depth used |
+| `accuracy_flag` | string \| null | `"correct"`, `"incorrect"`, `"unscored"`, or `null` |
 | `timestamp` | string | ISO-8601 UTC time the query was processed |
 
-### `GET /analytics/summary`
+### `GET /analytics/summary?system=graft`
 
 System usage overview.
+
+Query params:
+
+| Param | Type | Default | Description |
+|---|---|---|---|
+| `system` | string | `"graft"` | Filter by system (`"graft"`, `"baseline"`, or `"all"` for unfiltered) |
 
 Response:
 
@@ -974,7 +951,7 @@ Response:
 | `avg_latency_ms` | number | Average query processing time in ms (`0.0` when empty) |
 | `module_usage_counts` | object | `module name → activation count` |
 
-### `GET /analytics/slow?threshold_ms=1000`
+### `GET /analytics/slow?threshold_ms=1000&limit=100&system=graft`
 
 Queries whose execution time exceeded the threshold, newest first.
 
@@ -984,6 +961,7 @@ Query params:
 |---|---|---|---|
 | `threshold_ms` | number | `1000` | Return queries with `latency_ms > threshold_ms` (`>= 0`) |
 | `limit` | integer | `100` | Max rows to return (`1`–`1000`) |
+| `system` | string | `"graft"` | Filter by system (`"graft"`, `"baseline"`, or `"all"` for unfiltered) |
 
 Response:
 
@@ -991,10 +969,13 @@ Response:
 {
   "queries": [
     {
+      "id": 2,
       "query_text": "Compare the two documents in detail",
+      "system": "graft",
       "latency_ms": 2500.0,
       "modules_fired": ["fact_lookup", "multi_hop"],
       "retrieval_depth": "2",
+      "accuracy_flag": null,
       "timestamp": "2026-02-10T12:05:00+00:00"
     }
   ],
@@ -1005,5 +986,133 @@ Response:
 
 Entry shape is identical to `GET /analytics/queries`.
 
+### `PATCH /analytics/queries/{log_id}/accuracy`
+
+Record accuracy feedback for an existing logged query row.
+
+Request body:
+
+```json
+{
+  "accuracy_flag": "correct"
+}
+```
+
+`accuracy_flag` must be one of `"correct"`, `"incorrect"`, or `"unscored"` (`422` otherwise; `404` if `log_id` does not exist).
+
+Response (`200 OK`):
+
+```json
+{
+  "id": 1,
+  "accuracy_flag": "correct"
+}
+```
+
+---
+
+## 17. SSE Chat Endpoint (`POST /api/chat`)
+
+Streaming chat endpoint over uploaded documents or the full indexed corpus,
+implemented in `api/uploads.py` and registered on `api/main.py` via
+`include_router`. Covered by `tests/test_chat_endpoint.py`.
+
+### Pipeline Parity & Filtering
+
+- `run_query(prompt, doc_ids)` in `api/uploads.py` delegates directly to
+  `api.query_runner.execute_query`, the same shared pipeline used by
+  `POST /query` (`route -> retrieve -> specialist modules -> synthesize -> log_query`).
+- When `file_ids` is non-empty, `run_query` restricts retrieval to those
+  uploaded `document_id` values:
+  - Single file (`len(doc_ids) == 1`): `filters={"document_id": doc_ids[0]}`
+  - Multiple files (`len(doc_ids) > 1`): `filters={"document_id": {"$in": doc_ids}}`
+- `retrieval.retrieve` composes `filters` with the router's `level` filter via
+  Chroma's `$and` operator (Section 5). When `file_ids` is empty (`[]`), retrieval
+  searches the entire indexed collection.
+- Synthesis completes inside `execute_query` before any `meta` or `token` SSE
+  event is emitted.
+
+### Request
+
+```json
+{
+  "prompt": "What does GRAFT construct?",
+  "file_ids": ["<upload_id>"]
+}
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `prompt` | string | required | Non-empty user prompt (whitespace-only prompts return HTTP `422`) |
+| `file_ids` | array[string] | `[]` | Uploaded file IDs from `POST /api/files`; `[]` queries the full corpus |
+
+### Response (`text/event-stream`)
+
+Each message is formatted as `event: <name>\ndata: <json>\n\n` with headers
+`Cache-Control: no-cache` and `X-Accel-Buffering: no`.
+
+1. **`status`** (zero or more, only while an ID in `file_ids` is still `"uploaded"` or `"parsing"`, up to `CHAT_FILE_WAIT_TIMEOUT_SECONDS = 60.0`):
+   ```json
+   {"file": "<upload_id>", "status": "parsing", "state": "parsing"}
+   ```
+2. **`meta`** (emitted once after `run_query` finishes; `evidence[*].source` resolves uploaded filenames from `FILES` or SQLite):
+   ```json
+   {
+     "routing": {
+       "complexity": "simple",
+       "confidence": 0.9,
+       "retrieval_depth": 0,
+       "activated_modules": ["fact_lookup"]
+     },
+     "evidence": [
+       {
+         "source": "sample_test_doc.txt",
+         "page": null,
+         "chunk_id": "...",
+         "node_id": "...",
+         "level": 0,
+         "score": 0.91,
+         "text": "...",
+         "document_id": "<upload_id>"
+       }
+     ],
+     "module_results": [],
+     "latency_ms": 12.4
+   }
+   ```
+3. **`token`** (one or more, emitted sequentially after `meta`):
+   ```json
+   {"t": "GRAFT ", "text": "GRAFT "}
+   ```
+4. **`done`** (terminal event on success):
+   ```json
+   {}
+   ```
+5. **`error`** (terminal event on unknown/failed/timed-out upload or runtime failure):
+   ```json
+   {"message": "Could not process document: unknown file"}
+   ```
+
+---
+
+## Related documentation
+
+- [Architecture overview](architecture.md): how the pipeline stages fit together and
+  how the router picks retrieval depth and modules.
+- [Architecture decision records](adr/): why the system is designed the way it is.
+- [Scope and MVP definition](scope.md): what is in and out of scope.
+
 Contract update **v1.7** — added Section 16 query analytics endpoints
 (`api/routes/analytics.py`, registered in `api/main.py`).
+
+Contract update **v1.8** — removed the obsolete Embedding & Clustering
+documentation for `indexing/embed_cluster.py`. Clustering and
+summarisation are documented under Section 13 (`RecursiveSummarizer`).
+
+Contract update **v1.9** — added Section 17 `POST /api/chat` SSE contract
+(`api/uploads.py`, delegating to `api.query_runner.execute_query` with
+`document_id` filtering).
+
+Contract update **v1.10** — updated Section 16 analytics contracts with
+`?system=` filtering (`graft` default, `all` unfiltered), row `id`/`system`/`accuracy_flag`
+fields, and `PATCH /analytics/queries/{log_id}/accuracy` (issue #77).

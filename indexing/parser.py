@@ -34,13 +34,15 @@ def parse_document(filepath: str | PathLike[str]) -> str:
         if not path.exists():
             raise FileNotFoundError(f"Document not found: {path}")
         if extension == ".pdf":
-            parts = [
-                text.strip()
-                for page in PdfReader(path).pages
-                if (text := page.extract_text()) and text.strip()
-            ]
+            with path.open("rb") as fh:
+                parts = [
+                    text.strip()
+                    for page in PdfReader(fh).pages
+                    if (text := page.extract_text()) and text.strip()
+                ]
         else:
-            parts = [p.text.strip() for p in Document(path).paragraphs if p.text.strip()]
+            with path.open("rb") as fh:
+                parts = [p.text.strip() for p in Document(fh).paragraphs if p.text.strip()]
     except Exception as exc:
         raise DocumentParsingError(f"Could not parse document: {path}: {exc}") from exc
 

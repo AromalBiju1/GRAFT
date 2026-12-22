@@ -20,8 +20,10 @@ def ingest_document(
 ) -> list[dict]:
     """Parse a PDF/DOCX path and chunk it using the caller's unique document ID."""
     return chunk_text(
-        parse_document(filepath), document_id=document_id,
-        chunk_size=chunk_size, overlap=overlap,
+        parse_document(filepath),
+        document_id=document_id,
+        chunk_size=chunk_size,
+        overlap=overlap,
     )
 
 

@@ -30,6 +30,7 @@ class TestMultiHop:
             passage("d", "fourth passage", 0.1),
         ]
         result = MultiHopModule()(REQUEST_ID, "compare", context)
+        assert isinstance(result.result, str)
         assert result.result.count("---") == 2
         assert "first passage" in result.result
         assert "second passage" in result.result

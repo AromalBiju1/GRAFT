@@ -1,19 +1,26 @@
 """Router — query complexity classification + activation gating.
 
 Contract: docs/interfaces.md sections 4, 6, 7.
-Implements a cheap, dependency-free heuristic router so the pipeline is
-runnable without an LLM. Replace ``classify`` / ``route`` internals with a
-trained classifier when available; the public return shape stays the same.
-
+Rules are the default. Optional trained predictions share the same gating.
 Router thresholds are read from :mod:`config` to avoid magic numbers.
 """
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 from config import settings
+
+from .features import (
+    _CLAUSE_MARKERS,
+    _COMPOUND_OPERATION_COUNT,
+    _CONTRADICTION_HINTS,
+    _MULTI_HOP_HINTS,
+    _NUMERIC_HINTS,
+    _hint_fires,
+    validate_query,
+)
+from .trained import optional_model
 
 # Specialist module registry — single source of truth for activation names
 AVAILABLE_MODULES: tuple[str, ...] = (
@@ -47,61 +54,6 @@ _WEIGHT_PER_EXTRA_OP = 0.12
 CONFIDENCE_FLOOR = 0.7
 CONFIDENCE_CEILING = 1.0
 
-# Intent hints. These use word *stems* followed by ``\w*`` rather than
-# ``\b<word>\b``: a bare ``\bconflict\b`` does not match "conflicts", which
-# silently prevented contradiction detection from ever activating on the most
-# natural phrasing. Stems keep singular, plural and inflected forms matched.
-_NUMERIC_HINTS = re.compile(
-    r"(\d+[%$€₹]?|\$?\d[\d,]*\.?\d*|\btables?\b|\bcolumns?\b|\bsums?\b|\baverages?\b|\btotals?\b|compare.*\d)",
-    re.I,
-)
-_MULTI_HOP_HINTS = re.compile(
-    r"(\bcompar\w+|\bcontrast\w+|\bdifferences?\b|\brelationships?\b"
-    r"|\bacross\b|between.*and|\bboth\b|\ball three\b|\bmultiple\b)",
-    re.I,
-)
-_CONTRADICTION_HINTS = re.compile(
-    r"(\bconflict\w*|\bcontradict\w*|\binconsist\w*|\bdisagree\w*|\bversus\b|\bvs\.?|\boutdat\w*|\bsupersed\w*|\bobsolet\w*)",
-    re.I,
-)
-
-# Clause boundaries: a query built from several of these is asking for several
-# things at once, which is what separates "moderate" from "complex". A trailing
-# "?" is deliberately excluded -- it terminates the query rather than adding a
-# request, and counting it made every single-question lookup look compound.
-_CLAUSE_MARKERS = (";", ",", " and ", " then ", " also ", " plus ", " as well as ")
-
-# Distinct reasoning operations. A query requesting two or more of these is
-# compound, e.g. "compare A and B and explain the differences" asks for a
-# comparison *and* an explanation. The patterns are deliberately disjoint: a
-# word like "difference" belongs to exactly one operation, otherwise the
-# operation count double-counts and short comparisons get over-rated.
-_OPERATION_HINTS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("compare", re.compile(r"\b(compare|contrast|differences?|versus|vs\.?|relationship)\b", re.I)),
-    (
-        "explain",
-        re.compile(
-            r"\b(explain|why|reason|describe|discuss|elaborate|summarize|summarise)\b", re.I
-        ),
-    ),
-    ("enumerate", re.compile(r"\b(list|all|each|enumerate|every|across|per)\b", re.I)),
-    (
-        "aggregate",
-        re.compile(
-            r"\b(sum|total|average|mean|median|maximum|minimum|calculate|compute|count)\b", re.I
-        ),
-    ),
-    (
-        "detect_conflict",
-        re.compile(
-            r"(\bconflict\w*|\bcontradict\w*|\binconsist\w*|\bdisagree\w*|\bmismatch\w*"
-            r"|\boutdat\w*|\bsupersed\w*|\bobsolet\w*)\b",
-            re.I,
-        ),
-    ),
-)
-
-
 
 @dataclass(slots=True)
 class RoutingDecision:
@@ -117,11 +69,6 @@ class RoutingDecision:
             "retrieval_depth": self.retrieval_depth,
             "activated_modules": list(self.activated_modules),
         }
-
-
-def _COMPOUND_OPERATION_COUNT(query: str) -> int:
-    """Number of distinct reasoning operations the query asks for."""
-    return sum(1 for _, pattern in _OPERATION_HINTS if pattern.search(query))
 
 
 def complexity_score(query: str) -> float:
@@ -153,9 +100,9 @@ def complexity_score(query: str) -> float:
     # "compare A and B" stays cheaper than "compare A and B and explain why".
     extra_ops = min(max(0, operations - 1), COMPOUND_SATURATION_OPS - 1)
 
-    numeric_signal = 1.0 if _NUMERIC_HINTS.search(q) else 0.0
-    multi_hop_signal = 1.0 if _MULTI_HOP_HINTS.search(q) else 0.0
-    contradiction_signal = 1.0 if _CONTRADICTION_HINTS.search(q) else 0.0
+    numeric_signal = 1.0 if _hint_fires(_NUMERIC_HINTS, q) else 0.0
+    multi_hop_signal = 1.0 if _hint_fires(_MULTI_HOP_HINTS, q) else 0.0
+    contradiction_signal = 1.0 if _hint_fires(_CONTRADICTION_HINTS, q) else 0.0
 
     score = (
         _WEIGHT_LENGTH * length_signal
@@ -169,6 +116,16 @@ def complexity_score(query: str) -> float:
 
 
 def classify(query: str) -> tuple[str, float]:
+    """Use the configured classifier, with rules as the default and fallback."""
+    validate_query(query)
+    if settings.router_use_trained:
+        model = optional_model(settings.router_model_path)
+        if model is not None:
+            return model.predict(query)
+    return classify_rules(query)
+
+
+def classify_rules(query: str) -> tuple[str, float]:
     """Rule-based complexity classifier.
 
     Returns ``(label, confidence)``. Deterministic, no external calls.
@@ -221,7 +178,14 @@ def route(query: str, *, retrieval_depth_override: int | None = None) -> Routing
     ``retrieval_depth_override`` allows callers (e.g. evaluation harness)
     to force a depth for ablation without changing classifier logic.
     """
-    complexity, confidence = classify(query)
+    return make_decision(query, classify(query), retrieval_depth_override)
+
+
+def make_decision(
+    query: str, prediction: tuple[str, float], retrieval_depth_override: int | None = None
+) -> RoutingDecision:
+    """Apply shared gating to a classification, including benchmark predictions."""
+    complexity, confidence = prediction
 
     # Depth mapping: keep within 0..2 for the 3-level tree; deeper trees should
     # clamp or extend this mapping. This is the core of the gating contract --
@@ -239,11 +203,11 @@ def route(query: str, *, retrieval_depth_override: int | None = None) -> Routing
     activated: list[str] = ["fact_lookup"]
 
     if complexity != "simple":
-        if _CONTRADICTION_HINTS.search(query):
+        if _hint_fires(_CONTRADICTION_HINTS, query):
             activated.append("contradiction_detection")
-        if _NUMERIC_HINTS.search(query):
+        if _hint_fires(_NUMERIC_HINTS, query):
             activated.append("numeric_reasoning")
-        if _MULTI_HOP_HINTS.search(query) or _COMPOUND_OPERATION_COUNT(query) > 1:
+        if _hint_fires(_MULTI_HOP_HINTS, query) or _COMPOUND_OPERATION_COUNT(query) > 1:
             activated.append("multi_hop")
         # A complex query always needs at least one reasoning pass, even when
         # no hint keyword fired (e.g. a long, clause-heavy question).

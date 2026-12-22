@@ -151,9 +151,7 @@ async def index_documents(
 
                 content = await upload.read()
                 if not content:
-                    raise HTTPException(
-                        status_code=422, detail=f"File {upload.filename} is empty"
-                    )
+                    raise HTTPException(status_code=422, detail=f"File {upload.filename} is empty")
 
                 suffix = Path(upload.filename).suffix.lower()
                 tmp_file = tmp_path / f"{document_id}{suffix}"
