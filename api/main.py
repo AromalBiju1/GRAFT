@@ -9,7 +9,6 @@ Provides:
 from __future__ import annotations
 
 import logging
-import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -20,17 +19,17 @@ from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 import generation
+from api.document_id import _sanitize_document_id, _unique_document_id
 from api.query_runner import MODULE_REGISTRY, execute_query, to_evidence_dicts
 from api.routes.analytics import router as analytics_router
-from api.routes.indexing import _build_levels_dict, _sanitize_document_id, _unique_document_id
+from api.routes.indexing import _build_levels_dict
 from api.schemas import EvidenceItem, HealthResponse, QueryRequest, QueryResponse
 from api.uploads import _sniff_ok, effective_max_upload_mb, ensure_upload_dir
 from api.uploads import router as uploads_router
 from config import settings
 from db.logger import init_db, mark_stale_uploads_failed
 from embeddings import active_provider, collection_name, embed_text, embedding_dim
-from indexing.config import MAX_DOCUMENT_ID_LENGTH
-from indexing.pipeline import build_tree, index_document, persist_tree_nodes
+from indexing.pipeline import build_tree, existing_document_ids, index_document, persist_tree_nodes
 from logging_config import configure_logging
 from vector_store import ChromaVectorStore
 from version import __version__
@@ -289,12 +288,14 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
 
         all_nodes: list[Any] = []
         document_ids: list[str] = []
+        taken = existing_document_ids()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
             for uf in upload_files:
                 assert uf.filename is not None
-                doc_id = _unique_document_id(_sanitize_document_id(uf.filename), document_ids)
+                doc_id = _unique_document_id(_sanitize_document_id(uf.filename), taken)
+                taken.add(doc_id)
                 document_ids.append(doc_id)
 
                 ext = Path(uf.filename).suffix.lower()
@@ -387,11 +388,10 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
     if not isinstance(document_id, str) or not document_id.strip():
         raise HTTPException(status_code=422, detail="document_id must be a non-empty string")
 
-    safe_doc_id = re.sub(r"[^a-zA-Z0-9_-]", "_", document_id).strip("_")[:MAX_DOCUMENT_ID_LENGTH]
-    if not safe_doc_id:
-        raise HTTPException(
-            status_code=422, detail="document_id must contain alphanumeric characters"
-        )
+    safe_doc_id = _unique_document_id(
+        _sanitize_document_id(document_id),
+        existing_document_ids(),
+    )
 
     nodes = index_document(raw_text, document_id=safe_doc_id, source=source)
     return {

@@ -31,7 +31,7 @@ from indexing.config import (
 )
 from indexing.tree_node import TreeNode
 
-__all__ = ["index_document", "main", "persist_tree_nodes"]
+__all__ = ["existing_document_ids", "index_document", "main", "persist_tree_nodes"]
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +114,21 @@ def persist_tree_nodes(
         collection_name=collection_name or default_collection_name(),
     )
     _persist(nodes, store)
+
+
+def existing_document_ids(
+    *,
+    persist_path: Path | str | None = None,
+    collection_name: str | None = None,
+) -> set[str]:
+    """Return distinct ``document_id`` values already persisted in Chroma."""
+    from vector_store import ChromaVectorStore
+
+    store = ChromaVectorStore.shared(
+        persist_path=Path(persist_path) if persist_path else settings.chroma_path,
+        collection_name=collection_name or default_collection_name(),
+    )
+    return store.list_document_ids()
 
 
 def main() -> None:  # pragma: no cover

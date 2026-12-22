@@ -30,7 +30,6 @@ Response:
 
 from __future__ import annotations
 
-import re
 import tempfile
 from collections import Counter
 from collections.abc import Sequence
@@ -39,13 +38,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 
+from api.document_id import _sanitize_document_id, _unique_document_id
 from indexing.builder import build_documents
 from indexing.config import (
     ALLOWED_DOCUMENT_SUFFIXES,
     DEFAULT_CHUNK_OVERLAP,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_MIN_CLUSTER_SIZE,
-    MAX_DOCUMENT_ID_LENGTH,
 )
 from indexing.ingest import parse_document
 from indexing.store import persist_tree_nodes
@@ -59,25 +58,6 @@ router = APIRouter(tags=["indexing"])
 # ChromaVectorStore module constants so there is a single source of truth.
 DEFAULT_PERSIST_PATH = Path(DEFAULT_PERSIST_PATH)
 DEFAULT_COLLECTION = DEFAULT_COLLECTION_NAME
-
-DOCUMENT_ID_FALLBACK = "doc_001"
-
-
-def _sanitize_document_id(filename: str) -> str:
-    """Derive a safe document_id from a filename stem."""
-    stem = Path(filename).stem or DOCUMENT_ID_FALLBACK
-    sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", stem).strip("_")
-    return (sanitized or DOCUMENT_ID_FALLBACK)[:MAX_DOCUMENT_ID_LENGTH]
-
-
-def _unique_document_id(candidate: str, taken: Sequence[str]) -> str:
-    """Return *candidate* or a ``_1``/``_2`` suffixed variant not in *taken*."""
-    if candidate not in taken:
-        return candidate
-    suffix = 1
-    while f"{candidate}_{suffix}" in taken:
-        suffix += 1
-    return f"{candidate}_{suffix}"
 
 
 def _validate_extension(filename: str) -> None:
@@ -137,16 +117,20 @@ async def index_documents(
     document_ids: list[str] = []
     all_nodes: list[TreeNode] = []
 
+    store = ChromaVectorStore(
+        persist_path=DEFAULT_PERSIST_PATH,
+        collection_name=DEFAULT_COLLECTION,
+    )
     try:
+        taken = store.list_document_ids()
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
             documents: list[tuple[str, str, str]] = []
 
             for upload in upload_files:
                 assert upload.filename is not None
-                document_id = _unique_document_id(
-                    _sanitize_document_id(upload.filename), document_ids
-                )
+                document_id = _unique_document_id(_sanitize_document_id(upload.filename), taken)
+                taken.add(document_id)
                 document_ids.append(document_id)
 
                 content = await upload.read()
@@ -198,19 +182,14 @@ async def index_documents(
                     status_code=422, detail="No nodes generated from uploaded files"
                 )
 
-            store = ChromaVectorStore(
-                persist_path=DEFAULT_PERSIST_PATH,
-                collection_name=DEFAULT_COLLECTION,
-            )
-            try:
-                persist_tree_nodes(all_nodes, store)
-            finally:
-                store.close()
+            persist_tree_nodes(all_nodes, store)
 
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Indexing failed: {exc}") from exc
+    finally:
+        store.close()
 
     return {
         "status": "success",
