@@ -283,11 +283,11 @@ class TestIndexEndpoint:
         assert ids_one and ids_two
         assert ids_one.isdisjoint(ids_two)
 
-        for meta in raw_one["metadatas"]:
+        for meta in raw_one["metadatas"] or []:
             assert meta["document_id"] == "shared_doc"
             if meta["parent_id"]:
                 assert meta["parent_id"] in ids_one
-        for meta in raw_two["metadatas"]:
+        for meta in raw_two["metadatas"] or []:
             assert meta["document_id"] == "shared_doc_1"
             if meta["parent_id"]:
                 assert meta["parent_id"] in ids_two
