@@ -6,9 +6,9 @@ import asyncio
 import json
 import logging
 import re
+import tempfile
 import time
 import uuid
-import tempfile
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -64,9 +64,7 @@ def ensure_upload_dir() -> Path:
         with tempfile.NamedTemporaryFile(dir=target, prefix=".graft_write_check_"):
             pass
     except OSError as exc:
-        raise RuntimeError(
-            f"Cannot prepare writable upload directory {target}: {exc}"
-        ) from exc
+        raise RuntimeError(f"Cannot prepare writable upload directory {target}: {exc}") from exc
     return target
 
 

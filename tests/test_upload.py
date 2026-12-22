@@ -239,14 +239,16 @@ def test_cleans_up_uploaded_file_when_db_insert_fails(
         client.post("/api/files", files={"file": ("fail.txt", b"hello", "text/plain")})
     assert list(settings.upload_dir.glob("*")) == []
 
+
 def test_upload_dir_is_configurable_via_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from config import Settings
 
     custom = tmp_path / "custom_uploads"
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("UPLOAD_DIR", str(custom))
-    loaded = Settings(_env_file=None)
+    loaded = Settings()
     assert loaded.upload_dir == custom
 
 
@@ -259,9 +261,11 @@ def test_startup_fails_fast_when_upload_dir_is_a_file(
     monkeypatch.setattr(settings, "db_path", tmp_path / "logs.db")
     monkeypatch.setattr(settings, "warmup_on_startup", False)
 
-    with pytest.raises(RuntimeError, match="Cannot prepare writable upload directory"):
-        with TestClient(app):
-            pass
+    with (
+        pytest.raises(RuntimeError, match="Cannot prepare writable upload directory"),
+        TestClient(app),
+    ):
+        pass
 
 
 def test_startup_fails_fast_when_upload_dir_is_unwritable(
@@ -280,6 +284,8 @@ def test_startup_fails_fast_when_upload_dir_is_unwritable(
 
     monkeypatch.setattr(u.tempfile, "NamedTemporaryFile", raise_perm)
 
-    with pytest.raises(RuntimeError, match="Cannot prepare writable upload directory"):
-        with TestClient(app):
-            pass
+    with (
+        pytest.raises(RuntimeError, match="Cannot prepare writable upload directory"),
+        TestClient(app),
+    ):
+        pass
