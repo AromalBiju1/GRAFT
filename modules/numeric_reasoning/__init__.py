@@ -879,7 +879,8 @@ class NumericReasoningModule(BaseModule):
         mentions = []
         if arithmetic:
             mentions = [
-                item for item in _parse_general_mentions(query, "query", -1, 1.0, [])
+                item
+                for item in _parse_general_mentions(query, "query", -1, 1.0, [])
                 if item.kind not in {"page", "reference", "year"}
             ]
         if len(mentions) >= 2:
