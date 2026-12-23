@@ -12,10 +12,12 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
+import generation
 from api import main as api_main
 from config import settings
 from vector_store import ChromaVectorStore
@@ -26,6 +28,32 @@ SAMPLE_TEXT = (
     "Simple queries are answered from the leaf chunks. "
     "Complex queries retrieve deeper into the summary tree. "
 ) * 6
+
+
+class TestBuildLLMClient:
+    def test_uses_generation_factory(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings, "llm_enabled", True)
+        factory = Mock()
+        monkeypatch.setattr(generation, "create_llm_client", factory)
+
+        assert api_main._build_llm_client() is factory.return_value
+        factory.assert_called_once_with()
+
+    def test_disabled_skips_factory(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings, "llm_enabled", False)
+        factory = Mock()
+        monkeypatch.setattr(generation, "create_llm_client", factory)
+
+        assert api_main._build_llm_client() is None
+        factory.assert_not_called()
+
+    def test_factory_failure_falls_back(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings, "llm_enabled", True)
+        factory = Mock(side_effect=RuntimeError("provider unavailable"))
+        monkeypatch.setattr(generation, "create_llm_client", factory)
+
+        assert api_main._build_llm_client() is None
+        factory.assert_called_once_with()
 
 
 @pytest.fixture
