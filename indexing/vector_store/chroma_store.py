@@ -169,6 +169,16 @@ class ChromaVectorStore:
             )
         return results
 
+    def list_document_ids(self) -> set[str]:
+        """Return distinct ``document_id`` values currently stored in the collection."""
+        response = self._collection.get(include=["metadatas"])
+        metadatas = response.get("metadatas") or []
+        return {
+            str(meta["document_id"])
+            for meta in metadatas
+            if isinstance(meta, Mapping) and meta.get("document_id")
+        }
+
     def close(self) -> None:
         """Release ChromaDB resources held by this store instance."""
         if self._closed:

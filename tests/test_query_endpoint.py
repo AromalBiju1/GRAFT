@@ -221,3 +221,146 @@ class TestIndexEndpoint:
         )
         assert resp.status_code == 200, resp.text
         assert called, "multipart /index must embed with api.main.embed_text"
+
+    def test_json_index_duplicate_document_id_creates_distinct_queryable_trees(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from embeddings import collection_name as active_collection_name
+        from embeddings import embed_text
+        from retrieval import retrieve
+
+        monkeypatch.setattr(settings, "llm_enabled", False)
+
+        # Enough distinct sentences to generate multi-chunk trees with summaries
+        # so both leaf chunk_ids and {document_id}_summary_* node IDs are exercised.
+        text_alpha = " ".join(
+            f"Alpha telemetry protocol sentence {i} explains packet framing in detail."
+            for i in range(60)
+        )
+        text_beta = " ".join(
+            f"Beta orbital mechanics sentence {i} describes apogee burn maneuvers."
+            for i in range(60)
+        )
+
+        resp1 = client.post(
+            "/index",
+            json={"text": text_alpha, "document_id": "shared_doc", "source": "alpha.md"},
+        )
+        assert resp1.status_code == 200, resp1.text
+        payload1 = resp1.json()
+        assert payload1["document_id"] == "shared_doc"
+
+        resp2 = client.post(
+            "/index",
+            json={"text": text_beta, "document_id": "shared_doc", "source": "beta.md"},
+        )
+        assert resp2.status_code == 200, resp2.text
+        payload2 = resp2.json()
+        assert payload2["document_id"] == "shared_doc_1"
+
+        resp3 = client.post(
+            "/index",
+            json={"text": "Gamma short text.", "document_id": "shared_doc", "source": "gamma.md"},
+        )
+        assert resp3.status_code == 200, resp3.text
+        assert resp3.json()["document_id"] == "shared_doc_2"
+
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path,
+            collection_name=active_collection_name(),
+        )
+        assert store.list_document_ids() == {"shared_doc", "shared_doc_1", "shared_doc_2"}
+
+        # Inspect full stored trees for shared_doc and shared_doc_1 in Chroma
+        raw_one = store._collection.get(
+            where={"document_id": "shared_doc"}, include=["metadatas", "documents"]
+        )
+        raw_two = store._collection.get(
+            where={"document_id": "shared_doc_1"}, include=["metadatas", "documents"]
+        )
+        ids_one = set(raw_one["ids"])
+        ids_two = set(raw_two["ids"])
+        assert ids_one and ids_two
+        assert ids_one.isdisjoint(ids_two)
+
+        for meta in raw_one["metadatas"] or []:
+            assert meta["document_id"] == "shared_doc"
+            if meta["parent_id"]:
+                assert meta["parent_id"] in ids_one
+        for meta in raw_two["metadatas"] or []:
+            assert meta["document_id"] == "shared_doc_1"
+            if meta["parent_id"]:
+                assert meta["parent_id"] in ids_two
+
+        # Both documents must remain queryable independently
+        hits_one = retrieve(
+            embed_text("Alpha telemetry protocol"),
+            n_results=5,
+            retrieval_depth=1,
+            filters={"document_id": "shared_doc"},
+        )
+        hits_two = retrieve(
+            embed_text("Beta orbital mechanics"),
+            n_results=5,
+            retrieval_depth=1,
+            filters={"document_id": "shared_doc_1"},
+        )
+        assert hits_one and any("Alpha telemetry" in h["text"] for h in hits_one)
+        assert hits_two and any("Beta orbital" in h["text"] for h in hits_two)
+
+        # Also verify /query returns evidence from each without overwrite
+        q_one = client.post(
+            "/query",
+            json={"query": "Alpha telemetry protocol", "filters": {"document_id": "shared_doc"}},
+        )
+        q_two = client.post(
+            "/query",
+            json={"query": "Beta orbital mechanics", "filters": {"document_id": "shared_doc_1"}},
+        )
+        assert q_one.status_code == 200
+        assert q_two.status_code == 200
+        assert any("Alpha telemetry" in (ev.get("text") or "") for ev in q_one.json()["evidence"])
+        assert any("Beta orbital" in (ev.get("text") or "") for ev in q_two.json()["evidence"])
+
+    def test_json_and_multipart_sanitisation_and_dedupe_parity(self, client: TestClient) -> None:
+        import io
+
+        from docx import Document
+
+        from api.document_id import _sanitize_document_id
+
+        # Long / path-like / special-char IDs match _sanitize_document_id identically
+        raw_id = "/../my report (final).pdf"
+        expected_id = _sanitize_document_id(raw_id)
+        assert expected_id == "my_report__final"
+
+        resp_json = client.post(
+            "/index", json={"text": SAMPLE_TEXT, "document_id": raw_id, "source": "s.md"}
+        )
+        assert resp_json.status_code == 200, resp_json.text
+        assert resp_json.json()["document_id"] == expected_id
+
+        # Uploading a file whose stem sanitizes to the same ID deduplicates to _1
+        doc = Document()
+        doc.add_paragraph("Multipart upload sharing sanitized stem with prior JSON document.")
+        buf = io.BytesIO()
+        doc.save(buf)
+        resp_multi = client.post(
+            "/index",
+            files={
+                "files": (
+                    "my report (final).docx",
+                    buf.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert resp_multi.status_code == 200, resp_multi.text
+        assert resp_multi.json()["document_ids"] == [f"{expected_id}_1"]
+
+        # Subsequent JSON post with the plain sanitized ID deduplicates to _2
+        resp_json_2 = client.post(
+            "/index", json={"text": SAMPLE_TEXT, "document_id": expected_id, "source": "s2.md"}
+        )
+        assert resp_json_2.status_code == 200, resp_json_2.text
+        assert resp_json_2.json()["document_id"] == f"{expected_id}_2"
