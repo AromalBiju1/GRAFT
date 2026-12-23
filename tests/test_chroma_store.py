@@ -84,6 +84,13 @@ class ChromaVectorStoreTests(unittest.TestCase):
         self.assertEqual(results[0]["text"], "New")
         self.assertEqual(results[0]["metadata"]["level"], 1)
 
+    def test_list_document_ids_returns_distinct_stored_ids(self) -> None:
+        self.assertEqual(self.store.list_document_ids(), set())
+        self.store.insert("c1", "doc_a", "Text A1", [1.0, 0.0], {"level": 0})
+        self.store.insert("c2", "doc_a", "Text A2", [0.9, 0.1], {"level": 0})
+        self.store.insert("c3", "doc_b", "Text B1", [0.0, 1.0], {"level": 0})
+        self.assertEqual(self.store.list_document_ids(), {"doc_a", "doc_b"})
+
     def test_rejects_invalid_arguments(self) -> None:
         with self.assertRaises(ValueError):
             self.store.insert("", "doc_001", "Text", [1.0], {})

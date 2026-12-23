@@ -40,14 +40,13 @@ def test_pdf_upload_indexes_raw_text_once(tmp_path: Path, monkeypatch: pytest.Mo
     path = tmp_path / "doc.pdf"
     path.write_bytes(b"%PDF-1.4\n")
     fid = "test_pdf_upload"
-    u.FILES[fid] = {
-        "id": fid,
-        "name": "doc.pdf",
-        "size": path.stat().st_size,
-        "path": str(path),
-        "status": "uploaded",
-        "error": None,
-    }
+    db_logger.create_upload(
+        upload_id=fid,
+        name="doc.pdf",
+        size=path.stat().st_size,
+        path=path,
+        status="uploaded",
+    )
     seen: dict[str, object] = {}
 
     monkeypatch.setattr(ingest, "parse_document", lambda _path: "raw source text")
@@ -64,11 +63,10 @@ def test_pdf_upload_indexes_raw_text_once(tmp_path: Path, monkeypatch: pytest.Mo
 
     monkeypatch.setattr(pipeline, "index_document", fake_index)
 
-    try:
-        asyncio.run(u._process(fid))
-        assert u.FILES[fid]["status"] == "ready"
-    finally:
-        u.FILES.pop(fid, None)
+    asyncio.run(u._process(fid))
+    stored = db_logger.get_upload(fid)
+    assert stored is not None
+    assert stored["status"] == "ready"
 
     assert seen == {
         "text": "raw source text",
@@ -139,6 +137,64 @@ def test_upload_record_persists_in_sqlite_across_requests(client: TestClient) ->
     assert Path(stored["path"]).parent == settings.upload_dir
 
 
+def test_upload_parse_ready_survives_simulated_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import api.uploads as u
+
+    monkeypatch.setattr(settings, "embedding_provider", "stub")
+    monkeypatch.setattr(settings, "chroma_path", tmp_path / "chroma")
+    monkeypatch.setattr(settings, "db_path", tmp_path / "logs.db")
+    monkeypatch.setattr(settings, "upload_dir", tmp_path / "uploads")
+    monkeypatch.setattr(settings, "warmup_on_startup", False)
+
+    seen_statuses: list[str] = []
+    orig_create = db_logger.create_upload
+    orig_update = db_logger.update_upload_status
+
+    def spy_create(*args, **kwargs):
+        rec = orig_create(*args, **kwargs)
+        seen_statuses.append(rec["status"])
+        return rec
+
+    def spy_update(upload_id: str, status: str, error: str | None = None):
+        orig_update(upload_id, status, error=error)
+        persisted = db_logger.get_upload(upload_id)
+        assert persisted is not None
+        seen_statuses.append(persisted["status"])
+
+    monkeypatch.setattr(u, "create_upload", spy_create)
+    monkeypatch.setattr(u, "update_upload_status", spy_update)
+
+    content = b"Persisted upload content for restart verification."
+    with TestClient(app) as client_before_restart:
+        upload_resp = client_before_restart.post(
+            "/api/files",
+            files={"file": ("restart_doc.txt", content, "text/plain")},
+        )
+        assert upload_resp.status_code == 201
+        fid = upload_resp.json()["id"]
+        assert seen_statuses == ["uploaded", "parsing", "ready"]
+        assert client_before_restart.get(f"/api/files/{fid}").json()["status"] == "ready"
+
+    # Simulate a process restart by clearing in-process caches before booting a new lifespan.
+    ChromaVectorStore.reset_shared_cache()
+    db_logger._INITIALIZED_PATHS.clear()
+
+    with TestClient(app) as client_after_restart:
+        status_resp = client_after_restart.get(f"/api/files/{fid}")
+        assert status_resp.status_code == 200
+        assert status_resp.json() == {
+            "id": fid,
+            "name": "restart_doc.txt",
+            "size": len(content),
+            "status": "ready",
+            "error": None,
+        }
+
+    ChromaVectorStore.reset_shared_cache()
+
+
 def test_stale_uploads_marked_failed_on_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -182,3 +238,54 @@ def test_cleans_up_uploaded_file_when_db_insert_fails(
     with pytest.raises(OSError, match="disk full"):
         client.post("/api/files", files={"file": ("fail.txt", b"hello", "text/plain")})
     assert list(settings.upload_dir.glob("*")) == []
+
+
+def test_upload_dir_is_configurable_via_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from config import Settings
+
+    custom = tmp_path / "custom_uploads"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("UPLOAD_DIR", str(custom))
+    loaded = Settings()
+    assert loaded.upload_dir == custom
+
+
+def test_startup_fails_fast_when_upload_dir_is_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad_path = tmp_path / "not_a_dir"
+    bad_path.write_text("file", encoding="utf-8")
+    monkeypatch.setattr(settings, "upload_dir", bad_path)
+    monkeypatch.setattr(settings, "db_path", tmp_path / "logs.db")
+    monkeypatch.setattr(settings, "warmup_on_startup", False)
+
+    with (
+        pytest.raises(RuntimeError, match="Cannot prepare writable upload directory"),
+        TestClient(app),
+    ):
+        pass
+
+
+def test_startup_fails_fast_when_upload_dir_is_unwritable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import api.uploads as u
+
+    target = tmp_path / "ro_uploads"
+    target.mkdir()
+    monkeypatch.setattr(settings, "upload_dir", target)
+    monkeypatch.setattr(settings, "db_path", tmp_path / "logs.db")
+    monkeypatch.setattr(settings, "warmup_on_startup", False)
+
+    def raise_perm(*_args, **_kwargs):
+        raise PermissionError("read-only filesystem")
+
+    monkeypatch.setattr(u.tempfile, "NamedTemporaryFile", raise_perm)
+
+    with (
+        pytest.raises(RuntimeError, match="Cannot prepare writable upload directory"),
+        TestClient(app),
+    ):
+        pass
