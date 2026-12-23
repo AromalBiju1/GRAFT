@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from generation import synthesize
 from modules.numeric_reasoning import NumericReasoningModule
 from tests.modules_helpers import assert_common_output, passage
 
@@ -53,10 +54,66 @@ class TestNumericReasoning:
         result = NumericReasoningModule()(REQUEST_ID, "total", NUMERIC_CONTEXT).result
         assert {"numbers_found", "count", "result"} <= set(result)
 
-    def test_computed_operations_have_high_confidence(self) -> None:
-        for query in ("sum", "total", "average"):
-            result = NumericReasoningModule()(REQUEST_ID, query, NUMERIC_CONTEXT)
-            assert result.confidence >= 0.8, query
+    @pytest.mark.parametrize("word", ["assume", "shown", "consumer", "address", "meaning"])
+    def test_no_standalone_keyword(self, word: str) -> None:
+        result = NumericReasoningModule()(REQUEST_ID, f"What is {word}?", NUMERIC_CONTEXT)
+        assert isinstance(result.result, dict)
+        assert result.metadata["operation"] == "extract"
+        assert "operands_source" not in result.result
+
+    @pytest.mark.parametrize(
+        ("keyword", "operation", "expected"),
+        [
+            ("SUM", "sum", 18),
+            ("total", "sum", 18),
+            ("add", "sum", 18),
+            ("average", "average", 6),
+            ("mean", "average", 6),
+            ("difference", "difference", -5),
+            ("subtract", "difference", -5),
+            ("compare", "difference", -5),
+        ],
+    )
+    def test_query_operands(self, keyword: str, operation: str, expected: int) -> None:
+        query = f"{keyword}: 3, 8 and 7?"
+        result = NumericReasoningModule()(REQUEST_ID, query, NUMERIC_CONTEXT)
+        assert isinstance(result.result, dict)
+        assert result.metadata["operation"] == operation
+        assert result.result["result"] == expected
+        assert result.result["operands"] == ([3, 8] if operation == "difference" else [3, 8, 7])
+        assert result.result["operands_source"] == "query"
+        assert not result.evidence
+        assert result.confidence == 0.85
+
+    @pytest.mark.parametrize(
+        ("operation", "expected"), [("sum", 2700), ("average", 1350), ("difference", -300)]
+    )
+    @pytest.mark.parametrize("suffix", ["", " 99"])
+    def test_context_fallback(self, operation: str, expected: float, suffix: str) -> None:
+        query = operation + suffix
+        context = [*NUMERIC_CONTEXT, passage("extra", "Unrelated value 500.", 0.7)]
+        result = NumericReasoningModule()(REQUEST_ID, query, context)
+        assert isinstance(result.result, dict)
+        assert result.metadata["operation"] == operation
+        assert result.result["operands"] == [1200, 1500]
+        assert result.result["operands_source"] == "context_first2"
+        assert result.result["result"] == expected
+        assert result.confidence == 0
+        assert result.evidence == NUMERIC_CONTEXT
+        answer = synthesize(REQUEST_ID, query, context, [result])
+        assert answer["answer"] == NUMERIC_CONTEXT[0]["text"]
+
+    def test_partial_inputs_are_not_combined(self) -> None:
+        result = NumericReasoningModule()(REQUEST_ID, "add 7", [passage("a", "9", 0.9)])
+        assert isinstance(result.result, dict)
+        assert result.metadata["operation"] == "extract"
+        assert "operands_source" not in result.result
+
+    def test_query_without_context(self) -> None:
+        result = NumericReasoningModule()(REQUEST_ID, "total 1,200 and 3", [])
+        assert isinstance(result.result, dict)
+        assert result.result["result"] == 1203
+        assert result.result["operands_source"] == "query"
 
     def test_numbers_with_thousands_separators_are_parsed(self) -> None:
         context = [passage("a", "The total was 1,200 and the other was 1,500.", 0.9)]
@@ -94,6 +151,14 @@ class TestNumericReasoning:
         assert result.result["result"] == 1_500_000.0
         assert result.result["unit"] == "$"
         assert result.result["formatted"] == "$1,500,000"
+
+    def test_label_match_keeps_all_contributing_values(self) -> None:
+        context = [passage("a", "Revenue was 10. Revenue was 20. Revenue was 30.", 0.9)]
+        result = NumericReasoningModule()(REQUEST_ID, "total revenue", context)
+        assert isinstance(result.result, dict)
+        assert result.result["result"] == 60
+        assert result.result["operands_source"] == "context_matched"
+        assert result.confidence >= 0.8
 
     def test_table_column_is_summed(self) -> None:
         table = "| Year | Revenue | Costs |\n| 2023 | 100 | 40 |\n| 2024 | 200 | 60 |"

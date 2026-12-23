@@ -871,9 +871,22 @@ class NumericReasoningModule(BaseModule):
     name = "numeric_reasoning"
 
     def run(self, request_id: str, query: str, context: list[dict[str, Any]]) -> ModuleResult:
-        mentions = _parse_context(context)
         operation = _operation(query)
         terms = _query_terms(query)
+
+        source = None
+        arithmetic = operation in {"sum", "average", "difference"}
+        mentions = []
+        if arithmetic:
+            mentions = [
+                item
+                for item in _parse_general_mentions(query, "query", -1, 1.0, [])
+                if item.kind not in {"page", "reference", "year"}
+            ]
+        if len(mentions) >= 2:
+            source = "query"
+        else:
+            mentions = _parse_context(context)
 
         if not mentions:
             payload, _, mixed, _ = _build_payload("extract", [])
@@ -896,7 +909,20 @@ class NumericReasoningModule(BaseModule):
                 },
             )
 
-        selected, excluded_years = _select_for_operation(mentions, query, operation, terms)
+        if source == "query":
+            selected, excluded_years = mentions, 0
+        else:
+            selected, excluded_years = _select_for_operation(mentions, query, operation, terms)
+            if arithmetic:
+                if _label_matches(selected, terms):
+                    source = "context_matched"
+                elif len(selected) >= 2:
+                    source = "context_first2"
+                    selected = selected[:2]
+                else:
+                    operation = "extract"
+        if operation == "difference":
+            selected = selected[:2]
         payload, _, mixed, result_value = _build_payload(operation, selected)
 
         reason: str | None = None
@@ -905,6 +931,10 @@ class NumericReasoningModule(BaseModule):
             confidence = INSUFFICIENT_CONFIDENCE
         elif operation == "extract":
             confidence = 0.55 if selected else NO_NUMBERS_CONFIDENCE
+        elif source == "context_first2":
+            confidence = 0.0
+        elif source == "query":
+            confidence = MIXED_UNIT_CONFIDENCE if mixed else 0.85
         else:
             label_matched = bool(_label_matches(selected, terms))
             confidence = COMPUTED_CONFIDENCE if label_matched else FALLBACK_CONFIDENCE
@@ -912,6 +942,9 @@ class NumericReasoningModule(BaseModule):
                 confidence = FALLBACK_CONFIDENCE
             if mixed:
                 confidence = MIXED_UNIT_CONFIDENCE
+
+        if source and result_value is not None:
+            payload["operands_source"] = source
 
         metadata: dict[str, Any] = {
             "operation": operation,
@@ -929,7 +962,7 @@ class NumericReasoningModule(BaseModule):
             request_id=request_id,
             module=self.name,
             result=payload,
-            evidence=_evidence_for(selected, context),
+            evidence=[] if source == "query" else _evidence_for(selected, context),
             confidence=confidence,
             metadata=metadata,
         )
