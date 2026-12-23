@@ -3,6 +3,12 @@ name: CI
 on:
   pull_request:
     branches: [dev]
+  workflow_dispatch:
+    inputs:
+      rebuild_chroma:
+        description: Rebuild the sample Chroma store from scratch
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,23 +33,68 @@ jobs:
           pip install 'pytest>=8.0' 'pytest-asyncio>=0.23' 'pytest-cov>=5.0' ruff mypy
 
       - name: Report which embedder is in use
+        id: embedder
         # If this says "stub", the real model did not load and the integration
         # tests below will skip. CI must fail rather than quietly pass without
         # ever exercising semantic retrieval.
         run: |
-          python3 -c "
-          from embeddings import active_provider, embedding_dim
+          python3 - <<'PY'
+          import os
+          from config import settings
+          from embeddings import active_provider, collection_name, embedding_dim
           provider = active_provider()
           print(f'embedder={provider} dim={embedding_dim()}')
-          raise SystemExit(0 if provider == 'sentence-transformers' else 1)
-          "
+          if provider != 'sentence-transformers':
+              raise SystemExit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"provider={provider}", file=output)
+              print(f"model={settings.embedding_model}", file=output)
+              print(f"collection={collection_name()}", file=output)
+              print(f"dim={embedding_dim()}", file=output)
+          PY
+
+      - name: Identify sample store
+        id: store
+        env:
+          PREFIX: chroma-v1-${{ runner.os }}-${{ steps.embedder.outputs.provider }}-${{ steps.embedder.outputs.model }}-${{ hashFiles('data/sample_docs/**') }}-
+        run: echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+
+      - name: Restore latest matching sample store
+        if: ${{ !inputs.rebuild_chroma }}
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .graft/chroma
+          key: ${{ steps.store.outputs.prefix }}
+          restore-keys: ${{ steps.store.outputs.prefix }}
+
+      - name: Validate restored sample store
+        id: validate
+        if: steps.restore.outputs.cache-matched-key != ''
+        env:
+          COLLECTION: ${{ steps.embedder.outputs.collection }}
+          DIM: ${{ steps.embedder.outputs.dim }}
+        run: |
+          if python3 -m scripts.check_sample_cache "$COLLECTION" "$DIM"; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Restored Chroma store is unusable. Rebuilding."
+          fi
 
       - name: Index sample corpus
-        # test_benchmark_dataset_chunk_ids_exist asserts every benchmark chunk
-        # ID resolves in the default Chroma store. That store (.graft/chroma)
-        # is gitignored, so a fresh runner must build it first with the real
-        # embedder verified above.
-        run: python3 scripts/index_sample_corpus.py
+        if: steps.validate.outputs.valid != 'true'
+        run: |
+          rm -rf -- .graft/chroma
+          python3 scripts/index_sample_corpus.py
+
+      # Immutable keys let a repaired or forced build supersede a bad entry.
+      # The unique key prevents this action from restoring over the fresh store.
+      - name: Cache rebuilt sample store
+        if: steps.validate.outputs.valid != 'true'
+        uses: actions/cache@v4
+        with:
+          path: .graft/chroma
+          key: ${{ steps.store.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Run test suite
         # -rs so any skip is listed rather than hidden; the embedder check above
