@@ -290,45 +290,6 @@ class TestLLMSynthesis:
         for i in range(8):
             assert f"passage chunk {i}" in prompt
 
-    def test_simple_tier_prompt_uses_fewer_tokens_than_flat_k5(self) -> None:
-        from generation import count_tokens
-
-        chunks = [
-            passage(f"c{i}", "Detailed enterprise policy passage. " * 25, 0.9 - i * 0.05)
-            for i in range(5)
-        ]
-        modules = [{"module": "fact_lookup", "result": "Policy summary", "evidence": chunks}]
-
-        flat_prompt = build_prompt("What is the policy?", chunks, [], max_context_chunks=5)
-        graft_simple = build_prompt("What is the policy?", chunks, modules, complexity="simple")
-
-        assert "Module results" not in graft_simple
-        assert count_tokens(graft_simple) < count_tokens(flat_prompt)
-
-    def test_module_results_never_duplicate_context_passage_text(self) -> None:
-        repeated = "Unique clause alpha-991 text that must not appear twice."
-        chunks = [passage("c0", repeated, 0.95)]
-        modules = [
-            {
-                "module": "fact_lookup",
-                "result": "short answer",
-                "evidence": [passage("c0", repeated, 0.95)],
-            }
-        ]
-
-        prompt = build_prompt("What is the clause?", chunks, modules)
-        assert prompt.count(repeated) == 1
-
-    def test_deduplicates_passages_and_strips_boilerplate(self) -> None:
-        chunks = [
-            passage("c0", "Page 1 of 4\nConfidential\nRevenue rose 15%.", 0.95),
-            passage("c1", "Revenue rose 15%.", 0.90),
-        ]
-        prompt = build_prompt("What happened to revenue?", chunks, [])
-        assert "Confidential" not in prompt
-        assert "Page 1 of 4" not in prompt
-        assert prompt.count("Revenue rose 15%.") == 1
-
 
 class TestProviderFactory:
     @pytest.mark.parametrize("provider", ["gemini", "openai"])

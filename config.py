@@ -31,18 +31,6 @@ class Settings(BaseSettings):
     #: reached. Lower it for small-context local models; the dev launcher sets
     #: 4000 for llama.cpp (whose server here runs with 2048 tokens).
     llm_max_prompt_chars: int = Field(default=16000, gt=0)
-    #: Tier-adaptive retrieval k, prompt char ceilings, and decode max_tokens.
-    simple_n_results: int = Field(default=2, ge=1)
-    moderate_n_results: int = Field(default=4, ge=1)
-    complex_n_results: int = Field(default=5, ge=1)
-
-    simple_max_prompt_chars: int = Field(default=3000, gt=0)
-    moderate_max_prompt_chars: int = Field(default=6500, gt=0)
-    complex_max_prompt_chars: int = Field(default=10000, gt=0)
-
-    simple_max_tokens: int = Field(default=160, gt=0)
-    moderate_max_tokens: int = Field(default=320, gt=0)
-    complex_max_tokens: int = Field(default=512, gt=0)
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.5-flash"
     openai_api_key: str | None = None

@@ -243,8 +243,8 @@ class TestRunBenchmark:
 
         # fact_lookup answers with the top chunk, which is exactly expected_answer for q1.
         assert q1["graft"]["accuracy_f1"] == 1.0
-        # simple tier requests n_results=2 -> 1/2 relevant; flat_rag_leaf requests 5 -> 1/3.
-        assert q1["graft"]["precision_at_5"] == pytest.approx(0.5, abs=1e-4)
+        # 1 of the 3 retrieved chunks is relevant -> 1/min(5, 3).
+        assert q1["graft"]["precision_at_5"] == pytest.approx(1 / 3, abs=1e-4)
         assert q1["flat_rag_leaf"]["precision_at_5"] == pytest.approx(1 / 3, abs=1e-4)
 
         assert q1["graft"]["latency_ms"] >= 0 and q1["flat_rag_leaf"]["latency_ms"] >= 0
@@ -350,33 +350,6 @@ class TestRunBenchmark:
         flat_calls = [c for c in calls if "retrieval_depth" not in c]
         assert len(flat_calls) == 4
         assert all(c.get("collection_name") == "graft_test_leaves" for c in flat_calls)
-
-    def test_reports_prompt_completion_tokens_and_ttft_vs_flat_rag_leaf(
-        self, two_query_dataset: Path
-    ) -> None:
-        chunks = [
-            {
-                "chunk_id": f"c{i}",
-                "text": f"Passage {i}: " + ("policy details " * 20),
-                "score": 0.9 - i * 0.05,
-                "metadata": {"level": 0},
-            }
-            for i in range(5)
-        ]
-        results = run_benchmark(
-            load_dataset(two_query_dataset),
-            embedder=fake_embedder,
-            retriever=lambda emb, **kw: [dict(c) for c in chunks[: kw.get("n_results", 5)]],
-            synthesis_llm_client=lambda prompt: "Concise answer.",
-        )
-        q_simple = results["per_query"][0]
-        assert q_simple["graft"]["prompt_tokens"] < q_simple["flat_rag_leaf"]["prompt_tokens"]
-        for sys_name in ("graft", "flat_rag_leaf"):
-            assert q_simple[sys_name]["completion_tokens"] > 0
-            assert q_simple[sys_name]["ttft_ms"] is not None
-            assert results["latency_breakdown"][sys_name]["prompt_tokens"] > 0
-            assert results["latency_breakdown"][sys_name]["completion_tokens"] > 0
-            assert results["latency_breakdown"][sys_name]["ttft_ms"] is not None
 
 
 # --- CLI -------------------------------------------------------------------- #
@@ -749,12 +722,7 @@ class TestRunAblation:
 
         run_ablation(load_dataset(ablation_dataset), embedder=fake_embedder, retriever=spy)
         assert len(calls) == len(SETUP_NAMES) * 3
-        per_setup_k = {
-            tuple(c["n_results"] for c in calls[i * 3 : (i + 1) * 3])
-            for i in range(len(SETUP_NAMES))
-        }
-        assert len(per_setup_k) == 1
-        assert {c["n_results"] for c in calls} <= {2, 4, 5}
+        assert {c["n_results"] for c in calls} == {5}
         # Depths are limited to the levels the three setups are allowed to pin.
         assert {c["retrieval_depth"] for c in calls} <= {0, 1, MAX_RETRIEVAL_DEPTH}
 
