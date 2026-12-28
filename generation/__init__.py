@@ -57,10 +57,15 @@ def _select_passages(
     context: list[dict[str, Any]],
     modules_json: str,
     budget: int,
+    max_context_chunks: int | None = None,
 ) -> str:
     """Add ranked hits until the rendered prompt would exceed ``budget``."""
+    chunk_limit = MAX_CONTEXT_CHUNKS if max_context_chunks is None else max_context_chunks
+    if chunk_limit < 1:
+        raise ValueError("max_context_chunks must be >= 1")
+
     selected: list[str] = []
-    for index, chunk in enumerate(context[:MAX_CONTEXT_CHUNKS], start=1):
+    for index, chunk in enumerate(context[:chunk_limit], start=1):
         text = str(chunk.get("text") or "")
         entry = f"[{index}] {text}"
         if selected:
@@ -117,8 +122,9 @@ def build_prompt(
     context: list[dict[str, Any]],
     module_results: list[dict[str, Any]],
     max_chars: int | None = None,
+    max_context_chunks: int | None = None,
 ) -> str:
-    """Render already-normalised modules and the first five ranked retrieval hits.
+    """Render already-normalised modules and up to ``max_context_chunks`` hits.
 
     ``max_chars`` caps the whole prompt. Retrieval hits are added in rank order
     until the next one would exceed the budget; the first hit is truncated if it
@@ -131,7 +137,9 @@ def build_prompt(
 
     full_modules = json.dumps(module_results, indent=2, sort_keys=True, ensure_ascii=False)
     prompt = _render_prompt(
-        query, _select_passages(query, context, full_modules, budget), full_modules
+        query,
+        _select_passages(query, context, full_modules, budget, max_context_chunks),
+        full_modules,
     )
     if len(prompt) <= budget:
         return prompt
@@ -139,14 +147,18 @@ def build_prompt(
     compact_modules = _compact_modules(module_results)
     prompt = _render_prompt(
         query,
-        _select_passages(query, context, compact_modules, budget),
+        _select_passages(query, context, compact_modules, budget, max_context_chunks),
         compact_modules,
     )
     if len(prompt) <= budget:
         return prompt
 
     no_modules = "[]"
-    prompt = _render_prompt(query, _select_passages(query, context, no_modules, budget), no_modules)
+    prompt = _render_prompt(
+        query,
+        _select_passages(query, context, no_modules, budget, max_context_chunks),
+        no_modules,
+    )
     if len(prompt) <= budget:
         return prompt
 
@@ -158,7 +170,7 @@ def build_prompt(
     truncated_query = query[: budget - len(base)]
     prompt = _render_prompt(
         truncated_query,
-        _select_passages(truncated_query, context, no_modules, budget),
+        _select_passages(truncated_query, context, no_modules, budget, max_context_chunks),
         no_modules,
     )
     return prompt[:budget]
@@ -279,6 +291,7 @@ def synthesize(
     context: list[dict[str, Any]],
     module_results: Sequence[ModuleResult | dict[str, Any]],
     llm_client: Any = None,
+    max_context_chunks: int | None = None,
 ) -> dict[str, Any]:
     """Build a final response dict compatible with docs/interfaces.md section 9.
 
@@ -320,7 +333,13 @@ def synthesize(
             raise TypeError("llm_client must be callable or expose .generate(prompt)")
         from config import settings
 
-        prompt = build_prompt(query, context, normalised, max_chars=settings.llm_max_prompt_chars)
+        prompt = build_prompt(
+            query,
+            context,
+            normalised,
+            max_chars=settings.llm_max_prompt_chars,
+            max_context_chunks=max_context_chunks,
+        )
         try:
             llm_answer = generate(prompt)
         except Exception:

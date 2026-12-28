@@ -212,11 +212,21 @@ class TestRunBenchmark:
             load_dataset(two_query_dataset), embedder=fake_embedder, retriever=fake_retriever
         )
         assert results["n_queries"] == 2
+        systems = ("graft", "flat_rag_leaf", "flat_hybrid")
         for row in results["per_query"]:
-            for system in ("graft", "baseline"):
+            for system in systems:
                 assert set(METRIC_KEYS) <= set(row[system]), (system, row[system])
-        for system in ("graft", "baseline"):
+                assert "embed_ms" in row[system] and "retrieval_ms" in row[system]
+        for system in systems:
             assert set(results["aggregate"][system]) == set(METRIC_KEYS)
+            assert set(results["latency_breakdown"][system]) >= {
+                "embed_ms",
+                "retrieval_ms",
+                "pipeline_ms",
+                "total_ms",
+            }
+        sp = results["speedup"]["flat_rag_leaf_over_graft"]
+        assert {"speedup", "ci_95_low", "ci_95_high"} <= set(sp)
 
     def test_metric_values(self, two_query_dataset: Path) -> None:
         results = run_benchmark(
@@ -224,8 +234,9 @@ class TestRunBenchmark:
         )
         q1, q2 = results["per_query"]
 
-        # Baseline never gates: all four modules fire for both queries.
-        assert q1["baseline"]["modules_fired"] == q2["baseline"]["modules_fired"] == 4
+        # True flat baselines run 0 specialist modules.
+        assert q1["flat_rag_leaf"]["modules_fired"] == q2["flat_rag_leaf"]["modules_fired"] == 0
+        assert q1["flat_hybrid"]["modules_fired"] == q2["flat_hybrid"]["modules_fired"] == 0
         # GRAFT gates: the simple query pays for fact_lookup only.
         assert q1["graft"]["modules_fired"] == 1
         assert q2["graft"]["modules_fired"] > q1["graft"]["modules_fired"]
@@ -234,9 +245,9 @@ class TestRunBenchmark:
         assert q1["graft"]["accuracy_f1"] == 1.0
         # 1 of the 3 retrieved chunks is relevant -> 1/min(5, 3).
         assert q1["graft"]["precision_at_5"] == pytest.approx(1 / 3, abs=1e-4)
-        assert q1["baseline"]["precision_at_5"] == pytest.approx(1 / 3, abs=1e-4)
+        assert q1["flat_rag_leaf"]["precision_at_5"] == pytest.approx(1 / 3, abs=1e-4)
 
-        assert q1["graft"]["latency_ms"] >= 0 and q1["baseline"]["latency_ms"] >= 0
+        assert q1["graft"]["latency_ms"] >= 0 and q1["flat_rag_leaf"]["latency_ms"] >= 0
 
     def test_graft_retrieves_with_router_depth_baseline_does_not(
         self, two_query_dataset: Path
@@ -251,7 +262,19 @@ class TestRunBenchmark:
         graft_calls = [c for c in calls if "retrieval_depth" in c]
         baseline_calls = [c for c in calls if "retrieval_depth" not in c]
         assert [c["retrieval_depth"] for c in graft_calls] == [0, 2]
-        assert len(baseline_calls) == 2
+        assert len(baseline_calls) == 4  # 2 queries * (flat_rag_leaf + flat_hybrid)
+
+    def test_embedder_called_once_per_query_plus_warmup(self, two_query_dataset: Path) -> None:
+        embed_calls: list[str] = []
+
+        def counting_embedder(text: str) -> list[float]:
+            embed_calls.append(text)
+            return fake_embedder(text)
+
+        run_benchmark(
+            load_dataset(two_query_dataset), embedder=counting_embedder, retriever=fake_retriever
+        )
+        assert embed_calls == ["warm-up", SIMPLE_Q, COMPLEX_Q]
 
     def test_injected_retriever_is_restored(self, two_query_dataset: Path) -> None:
         before = baseline_module.retrieve
@@ -265,7 +288,7 @@ class TestRunBenchmark:
             return [
                 {
                     s: {k: q[s][k] for k in METRIC_KEYS if k != "latency_ms"}
-                    for s in ("graft", "baseline")
+                    for s in ("graft", "flat_rag_leaf", "flat_hybrid")
                 }
                 for q in r["per_query"]
             ]
@@ -275,6 +298,58 @@ class TestRunBenchmark:
         b = run_benchmark(recs, embedder=fake_embedder, retriever=fake_retriever, seed=7)
         assert stable(a) == stable(b)
         assert a["seed"] == 7
+
+    def test_baseline_n_results_and_llm_latency_breakdown(self, two_query_dataset: Path) -> None:
+        chunks_8 = [
+            {
+                "chunk_id": f"c{i}",
+                "text": f"Passage chunk {i}.",
+                "score": 0.9 - i * 0.05,
+                "metadata": {"level": 0},
+            }
+            for i in range(8)
+        ]
+        prompts: list[str] = []
+
+        def fake_llm(prompt: str) -> str:
+            prompts.append(prompt)
+            return "Synthesized answer"
+
+        results = run_benchmark(
+            load_dataset(two_query_dataset),
+            embedder=fake_embedder,
+            retriever=lambda emb, **kw: [dict(c) for c in chunks_8[: kw.get("n_results", 5)]],
+            baseline_n_results=8,
+            synthesis_llm_client=fake_llm,
+        )
+        q1 = results["per_query"][0]
+        assert q1["flat_rag_leaf"]["llm_ttft_ms"] is not None
+        assert q1["flat_rag_leaf"]["llm_total_ms"] is not None
+        assert results["latency_breakdown"]["flat_rag_leaf"]["llm_total_ms"] is not None
+        # Prompts: 0=graft (5 chunks), 1=flat_rag_leaf (8 chunks), 2=flat_hybrid (8 chunks)
+        assert "Passage chunk 7." not in prompts[0]
+        assert "Passage chunk 7." in prompts[1]
+        assert "Passage chunk 7." in prompts[2]
+
+    def test_default_retriever_passes_leaf_collection_to_flat_baselines(
+        self, two_query_dataset: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[dict[str, Any]] = []
+
+        def spy_retrieve(embedding: list[float], **kwargs: Any) -> list[dict[str, Any]]:
+            calls.append(kwargs)
+            return fake_retriever(embedding, **kwargs)
+
+        monkeypatch.setattr("retrieval.retrieve", spy_retrieve)
+        monkeypatch.setattr(
+            "indexing.pipeline.ensure_leaf_collection", lambda **_kw: "graft_test_leaves"
+        )
+
+        run_benchmark(load_dataset(two_query_dataset), embedder=fake_embedder)
+
+        flat_calls = [c for c in calls if "retrieval_depth" not in c]
+        assert len(flat_calls) == 4
+        assert all(c.get("collection_name") == "graft_test_leaves" for c in flat_calls)
 
 
 # --- CLI -------------------------------------------------------------------- #
@@ -329,7 +404,8 @@ class TestCli:
             "Modules fired",
             "precision@5",
             "GRAFT",
-            "Baseline",
+            "FlatLeaf",
+            "FlatHybrid",
         ):
             assert label in stdout
 
@@ -839,7 +915,7 @@ class TestAblationCli:
         )
         data = json.loads(out.read_text(encoding="utf-8"))
         assert "mode" not in data
-        assert set(data["aggregate"]) == {"graft", "baseline"}
+        assert set(data["aggregate"]) == {"graft", "flat_rag_leaf", "flat_hybrid"}
 
     def test_malformed_dataset_still_exits_1_in_ablation_mode(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -861,7 +937,9 @@ class TestBenchmarkAnalyticsLogging:
     def test_two_record_benchmark_logs_and_populates_flags(
         self, two_query_dataset: Path, tmp_path: Path
     ) -> None:
-        scores = iter(["3\nExact match", "1\nPartial", "0\nWrong", "2\nMostly right"])
+        scores = iter(
+            ["3\nExact match", "1\nPartial", "2\nOkay", "0\nWrong", "2\nMostly right", "1\nPartial"]
+        )
         out = tmp_path / "results.json"
 
         code = main(
@@ -876,8 +954,12 @@ class TestBenchmarkAnalyticsLogging:
             resp = client.get("/analytics/queries", params={"system": "benchmark_*"})
             assert resp.status_code == 200
             rows = resp.json()["queries"]
-            assert len(rows) == 4
-            assert {r["system"] for r in rows} == {"benchmark_graft", "benchmark_baseline"}
+            assert len(rows) == 6
+            assert {r["system"] for r in rows} == {
+                "benchmark_graft",
+                "benchmark_flat_rag_leaf",
+                "benchmark_flat_hybrid",
+            }
             assert {r["accuracy_flag"] for r in rows} == {"correct", "unscored", "incorrect"}
 
             # Production graft traffic remains separated from benchmark_* rows.

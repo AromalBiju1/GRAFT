@@ -130,7 +130,7 @@ class TestBaselineComparison:
         client.post("/index", json={"text": text, "document_id": "sd", "source": "sample_docs.md"})
 
         out = run_baseline("req_base", "What documents are in the collection?", embed_text("query"))
-        assert out["mode"] == "baseline_flat"
+        assert out["mode"] == "baseline_all_modules"
         assert len(out["module_results"]) == 4
         assert {m["module"] for m in out["module_results"]} == {
             "fact_lookup",
