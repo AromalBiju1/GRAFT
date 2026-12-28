@@ -117,4 +117,31 @@ def retrieve(
     return hits[:n_results]
 
 
-__all__ = ["MAX_RETRIEVAL_DEPTH", "retrieve"]
+def pack_hierarchical_context(
+    hits: list[dict[str, Any]],
+    *,
+    complexity: str | None = None,
+    max_summaries: int = 2,
+    max_chunks: int | None = None,
+) -> list[dict[str, Any]]:
+    """Order hits for LLM synthesis: summary-first for complex queries, score order otherwise."""
+    if not hits:
+        return []
+    limit = len(hits) if max_chunks is None else max(1, max_chunks)
+    if complexity != "complex":
+        return hits[:limit]
+
+    summaries: list[dict[str, Any]] = []
+    leaves: list[dict[str, Any]] = []
+    for hit in hits:
+        level = int((hit.get("metadata") or {}).get("level", 0) or 0)
+        if level > 0 and len(summaries) < max_summaries:
+            summaries.append(hit)
+        else:
+            leaves.append(hit)
+
+    remaining = max(0, limit - len(summaries))
+    return [*summaries, *leaves[:remaining]]
+
+
+__all__ = ["MAX_RETRIEVAL_DEPTH", "retrieve", "pack_hierarchical_context"]

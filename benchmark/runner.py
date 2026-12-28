@@ -483,13 +483,18 @@ def run_graft(
     Invalid queries, blank request IDs, and invalid router thresholds raise
     :class:`ValueError`. Errors from the supplied callbacks and modules propagate.
     """
+    from generation import get_tier_budget
+
     depth_override = None if setup is None else setup.retrieval_depth
     decision = router_fn(query, retrieval_depth_override=depth_override)
     activated = _setup_modules(setup, decision.activated_modules)
+    tier_budget = get_tier_budget(decision.complexity)
+    n_results = tier_budget.n_results if tier_budget is not None else GRAFT_N_RESULTS
+
     embedding = query_embedding if query_embedding is not None else embedder(query)
     retrieved = retriever(
         embedding,
-        n_results=GRAFT_N_RESULTS,
+        n_results=n_results,
         retrieval_depth=decision.retrieval_depth,
     )
     module_results: list[ModuleResult] = [
@@ -502,7 +507,8 @@ def run_graft(
             retrieved,
             module_results,
             llm_client=llm_client,
-            max_context_chunks=GRAFT_N_RESULTS,
+            max_context_chunks=n_results,
+            complexity=decision.complexity,
         )
     else:
         final = synthesize(request_id, query, retrieved, module_results)
@@ -579,17 +585,35 @@ def _timed_llm_client(
     llm_client: Any,
     ttft_out: list[float | None],
     total_out: list[float | None],
+    prompt_tokens_out: list[int | None],
+    completion_tokens_out: list[int | None],
 ) -> Any:
-    """Wrap an LLM callable/client to record TTFT (for iterables) and total LLM ms."""
+    """Wrap an LLM callable/client to record TTFT, total ms, and token counts."""
     if llm_client is None:
         ttft_out.append(None)
         total_out.append(None)
+        prompt_tokens_out.append(None)
+        completion_tokens_out.append(None)
         return None
-    fn = llm_client if callable(llm_client) else llm_client.generate
 
-    def _wrapped(prompt: str) -> str:
+    import inspect
+
+    from generation import count_tokens
+
+    fn = llm_client if callable(llm_client) else llm_client.generate
+    try:
+        params = inspect.signature(fn).parameters
+        accepts_max_tokens = "max_tokens" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_max_tokens = False
+
+    def _wrapped(prompt: str, **kwargs: Any) -> str:
+        prompt_tokens_out.append(count_tokens(prompt))
         start = time.perf_counter()
-        raw = fn(prompt)
+        call_kwargs = kwargs if accepts_max_tokens else {}
+        raw = fn(prompt, **call_kwargs)
         if not isinstance(raw, str) and hasattr(raw, "__iter__"):
             chunks: list[str] = []
             first_seen = False
@@ -600,12 +624,14 @@ def _timed_llm_client(
                 chunks.append(str(part))
             if not first_seen:
                 ttft_out.append(round((time.perf_counter() - start) * 1000.0, 3))
-            total_out.append(round((time.perf_counter() - start) * 1000.0, 3))
-            return "".join(chunks)
-        elapsed = round((time.perf_counter() - start) * 1000.0, 3)
-        ttft_out.append(elapsed)
-        total_out.append(elapsed)
-        return str(raw)
+            text = "".join(chunks)
+        else:
+            elapsed = round((time.perf_counter() - start) * 1000.0, 3)
+            ttft_out.append(elapsed)
+            text = str(raw)
+        total_out.append(round((time.perf_counter() - start) * 1000.0, 3))
+        completion_tokens_out.append(count_tokens(text))
+        return text
 
     return _wrapped
 
@@ -719,8 +745,16 @@ def run_benchmark(
             ret_times: list[float] = []
             ttft_times: list[float | None] = []
             llm_times: list[float | None] = []
+            prompt_tokens_list: list[int | None] = []
+            completion_tokens_list: list[int | None] = []
             timed_ret = _timed_retriever(retriever, ret_times)
-            timed_llm = _timed_llm_client(synthesis_llm_client, ttft_times, llm_times)
+            timed_llm = _timed_llm_client(
+                synthesis_llm_client,
+                ttft_times,
+                llm_times,
+                prompt_tokens_list,
+                completion_tokens_list,
+            )
 
             out, pipeline_ms = measure_latency(
                 fn, *args, retriever=timed_ret, llm_client=timed_llm, **kw
@@ -729,6 +763,8 @@ def run_benchmark(
             retrieval_ms = sum(ret_times)
             llm_ttft_ms = ttft_times[-1] if ttft_times else None
             llm_total_ms = llm_times[-1] if llm_times else None
+            prompt_tokens = prompt_tokens_list[-1] if prompt_tokens_list else None
+            completion_tokens = completion_tokens_list[-1] if completion_tokens_list else None
 
             row_id = (
                 _safe_log_benchmark_query(
@@ -755,8 +791,11 @@ def run_benchmark(
                 **_score(out["answer"], out["retrieval"], out["module_results"], record, total_ms),
                 "embed_ms": round(query_embed_ms, 3),
                 "retrieval_ms": round(retrieval_ms, 3),
+                "ttft_ms": llm_ttft_ms,
                 "llm_ttft_ms": llm_ttft_ms,
                 "llm_total_ms": llm_total_ms,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
                 "pipeline_ms": round(pipeline_ms, 3),
                 "modules": [m["module"] for m in out["module_results"]],
                 "judge_score": score,
@@ -819,8 +858,8 @@ def run_benchmark(
     systems = ("graft", "flat_rag_leaf", "flat_hybrid")
     agg = {sys_name: aggregate(per_query, sys_name) for sys_name in systems}
 
-    def _opt_mean(values: list[float | None]) -> float | None:
-        present = [v for v in values if v is not None]
+    def _opt_mean(values: Sequence[int | float | None]) -> float | None:
+        present = [float(v) for v in values if v is not None]
         return _mean(present) if present else None
 
     latency_breakdown = {
@@ -828,8 +867,11 @@ def run_benchmark(
             "embed_ms": _mean([q[sys_name]["embed_ms"] for q in per_query]),
             "retrieval_ms": _mean([q[sys_name]["retrieval_ms"] for q in per_query]),
             "pipeline_ms": _mean([q[sys_name]["pipeline_ms"] for q in per_query]),
+            "ttft_ms": _opt_mean([q[sys_name]["ttft_ms"] for q in per_query]),
             "llm_ttft_ms": _opt_mean([q[sys_name]["llm_ttft_ms"] for q in per_query]),
             "llm_total_ms": _opt_mean([q[sys_name]["llm_total_ms"] for q in per_query]),
+            "prompt_tokens": _opt_mean([q[sys_name]["prompt_tokens"] for q in per_query]),
+            "completion_tokens": _opt_mean([q[sys_name]["completion_tokens"] for q in per_query]),
             "total_ms": _mean([q[sys_name]["latency_ms"] for q in per_query]),
         }
         for sys_name in systems
@@ -1125,8 +1167,10 @@ def format_summary(results: dict[str, Any]) -> str:
     for label, key in (
         ("Embed latency (ms)", "embed_ms"),
         ("Retrieval latency (ms)", "retrieval_ms"),
-        ("LLM TTFT (ms)", "llm_ttft_ms"),
+        ("LLM TTFT (ms)", "ttft_ms"),
         ("LLM total (ms)", "llm_total_ms"),
+        ("Prompt tokens", "prompt_tokens"),
+        ("Completion tokens", "completion_tokens"),
     ):
         g_val = lat.get("graft", {}).get(key)
         fl_val = lat.get("flat_rag_leaf", {}).get(key)
