@@ -88,10 +88,10 @@ class TestNoGating:
 
 
 class TestResponseShape:
-    def test_mode_is_baseline_flat(self, retriever: FakeRetriever) -> None:
+    def test_mode_is_baseline_all_modules(self, retriever: FakeRetriever) -> None:
         out = baseline.run_baseline("req_1", SIMPLE_QUERY, fake_embed(SIMPLE_QUERY))
 
-        assert out["mode"] == "baseline_flat"
+        assert out["mode"] == "baseline_all_modules"
 
     def test_output_includes_module_results_and_retrieval(self, retriever: FakeRetriever) -> None:
         out = baseline.run_baseline("req_1", SIMPLE_QUERY, fake_embed(SIMPLE_QUERY))
@@ -116,9 +116,15 @@ class TestResponseShape:
 
         seen: list[tuple[Any, ...]] = []
 
-        def spy(request_id: str, query: str, context: list, module_results: list) -> dict[str, Any]:
+        def spy(
+            request_id: str,
+            query: str,
+            context: list,
+            module_results: list,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
             seen.append((request_id, query, context, module_results))
-            return generation.synthesize(request_id, query, context, module_results)
+            return generation.synthesize(request_id, query, context, module_results, **kwargs)
 
         monkeypatch.setattr(baseline, "synthesize", spy)
         out = baseline.run_baseline("req_1", COMPLEX_QUERY, fake_embed(COMPLEX_QUERY))
@@ -131,7 +137,9 @@ class TestResponseShape:
         assert all(isinstance(r, ModuleResult) for r in module_results)
 
         # answer/evidence are exactly what synthesize produced for those inputs
-        expected = generation.synthesize("req_1", COMPLEX_QUERY, context, module_results)
+        expected = generation.synthesize(
+            "req_1", COMPLEX_QUERY, context, module_results, max_context_chunks=8
+        )
         assert out["answer"] == expected["answer"]
         assert out["evidence"] == expected["evidence"]
 
@@ -165,3 +173,184 @@ class TestDegenerateInput:
 
         assert {m["module"] for m in out["module_results"]} == EXPECTED_MODULES
         assert out["answer"]
+
+
+class TestFlatRagLeaf:
+    def test_runs_zero_modules_and_returns_zero_summary_nodes(self) -> None:
+        mixed_nodes = [
+            {
+                "chunk_id": "leaf_1",
+                "text": "Leaf one.",
+                "score": 0.9,
+                "metadata": {"level": 0, "node_type": "leaf"},
+            },
+            {
+                "chunk_id": "sum_1",
+                "text": "Summary node.",
+                "score": 0.95,
+                "metadata": {"level": 1, "node_type": "summary"},
+            },
+            {
+                "chunk_id": "leaf_2",
+                "text": "Leaf two.",
+                "score": 0.8,
+                "metadata": {"level": 0, "node_type": "leaf"},
+            },
+        ]
+        calls: list[dict[str, Any]] = []
+
+        def direct_retriever(embedding: list[float], **kwargs: Any) -> list[dict[str, Any]]:
+            calls.append(kwargs)
+            return [dict(x) for x in mixed_nodes]
+
+        out = baseline.run_flat_rag_leaf(
+            "req_leaf",
+            SIMPLE_QUERY,
+            fake_embed(SIMPLE_QUERY),
+            n_results=5,
+            retriever=direct_retriever,
+            collection_name="custom_leaves",
+        )
+
+        assert out["mode"] == "flat_rag_leaf"
+        assert out["module_results"] == []
+        assert len(out["retrieval"]) == 2
+        assert all((r["metadata"].get("level", 0) == 0) for r in out["retrieval"])
+        assert calls[0]["collection_name"] == "custom_leaves"
+        assert "retrieval_depth" not in calls[0]
+
+    def test_does_not_mutate_global_baseline_retrieve(self) -> None:
+        original = baseline.retrieve
+        calls: list[int] = []
+
+        def custom_retriever(embedding: list[float], **kwargs: Any) -> list[dict[str, Any]]:
+            calls.append(kwargs["n_results"])
+            return [passage("c1", "Paris", 0.9)]
+
+        baseline.run_flat_rag_leaf(
+            "req_safe", SIMPLE_QUERY, fake_embed(SIMPLE_QUERY), retriever=custom_retriever
+        )
+        assert baseline.retrieve is original
+        assert calls == [5]
+
+    def test_flat_rag_k8_passes_all_8_chunks_to_llm_prompt(self) -> None:
+        passages = [passage(f"c{i}", f"Fact {i}", 0.9 - i * 0.01) for i in range(8)]
+        prompts: list[str] = []
+
+        def fake_llm(prompt: str) -> str:
+            prompts.append(prompt)
+            return "Synthesized"
+
+        out = baseline.run_flat_rag_leaf(
+            "req_k8",
+            SIMPLE_QUERY,
+            fake_embed(SIMPLE_QUERY),
+            n_results=8,
+            retriever=lambda emb, **kw: passages[: kw["n_results"]],
+            llm_client=fake_llm,
+        )
+
+        assert out["mode"] == "flat_rag_leaf_k8"
+        assert out["module_results"] == []
+        assert len(prompts) == 1
+        for i in range(8):
+            assert f"Fact {i}" in prompts[0]
+
+
+class TestFlatHybrid:
+    def test_runs_zero_modules_and_fuses_dense_with_bm25(self) -> None:
+        mixed_nodes = [
+            {
+                "chunk_id": "leaf_dense",
+                "text": "General background text.",
+                "score": 0.95,
+                "metadata": {"level": 0, "node_type": "leaf"},
+            },
+            {
+                "chunk_id": "sum_node",
+                "text": "Paris is the capital of France.",
+                "score": 0.99,
+                "metadata": {"level": 1, "node_type": "summary"},
+            },
+            {
+                "chunk_id": "leaf_lexical",
+                "text": "Paris is the capital of France.",
+                "score": 0.70,
+                "metadata": {"level": 0, "node_type": "leaf"},
+            },
+            {
+                "chunk_id": "leaf_partial",
+                "text": "Capital city overview.",
+                "score": 0.65,
+                "metadata": {"level": 0, "node_type": "leaf"},
+            },
+        ]
+
+        out = baseline.run_flat_hybrid(
+            "req_hybrid",
+            SIMPLE_QUERY,
+            fake_embed(SIMPLE_QUERY),
+            n_results=2,
+            retriever=lambda emb, **kw: [dict(x) for x in mixed_nodes],
+            collection_name="custom_leaves",
+        )
+
+        assert out["mode"] == "flat_hybrid"
+        assert out["module_results"] == []
+        assert [r["chunk_id"] for r in out["retrieval"]] == ["leaf_lexical", "leaf_dense"]
+        assert all((r["metadata"].get("level", 0) == 0) for r in out["retrieval"])
+
+    def test_leaf_collection_excludes_summary_nodes(self, tmp_path: Any) -> None:
+        from indexing.pipeline import ensure_leaf_collection, persist_tree_nodes
+        from indexing.tree_node import TreeNode
+        from indexing.vector_store import ChromaVectorStore
+
+        nodes = [
+            TreeNode(
+                node_id="leaf_0",
+                text="Leaf chunk zero.",
+                level=0,
+                parent_id="root_1",
+                embedding=[1.0, 0.0, 0.0, 0.0],
+                metadata={"document_id": "doc_1"},
+            ),
+            TreeNode(
+                node_id="root_1",
+                text="Summary root.",
+                level=1,
+                child_ids=["leaf_0"],
+                embedding=[1.0, 0.0, 0.0, 0.0],
+                metadata={"document_id": "doc_1"},
+            ),
+        ]
+        try:
+            persist_tree_nodes(nodes, persist_path=tmp_path, collection_name="test_tree")
+            out = baseline.run_flat_rag_leaf(
+                "req_chroma",
+                "leaf",
+                [1.0, 0.0, 0.0, 0.0],
+                n_results=5,
+                persist_path=tmp_path,
+                collection_name="test_tree_leaves",
+            )
+            assert out["module_results"] == []
+            assert [r["chunk_id"] for r in out["retrieval"]] == ["leaf_0"]
+
+            # Also verify backfill when leaf collection starts empty
+            backfilled = ensure_leaf_collection(
+                persist_path=tmp_path,
+                source_collection_name="test_tree",
+                target_leaf_collection_name="test_tree_leaves_backfill",
+            )
+            assert backfilled == "test_tree_leaves_backfill"
+            out_bf = baseline.run_flat_rag_leaf(
+                "req_bf",
+                "leaf",
+                [1.0, 0.0, 0.0, 0.0],
+                n_results=5,
+                persist_path=tmp_path,
+                collection_name=backfilled,
+            )
+            assert [r["chunk_id"] for r in out_bf["retrieval"]] == ["leaf_0"]
+        finally:
+            ChromaVectorStore.reset_shared_cache()

@@ -60,9 +60,9 @@ import logging
 import random
 import re
 import sys
+import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple, cast
@@ -467,6 +467,8 @@ def run_graft(
     setup: AblationSetup | None = None,
     *,
     router_fn: Callable[..., RoutingDecision] = route,
+    query_embedding: list[float] | None = None,
+    llm_client: Any = None,
 ) -> dict[str, Any]:
     """Answer a query with router-selected retrieval depth and specialist modules.
 
@@ -484,15 +486,26 @@ def run_graft(
     depth_override = None if setup is None else setup.retrieval_depth
     decision = router_fn(query, retrieval_depth_override=depth_override)
     activated = _setup_modules(setup, decision.activated_modules)
+    embedding = query_embedding if query_embedding is not None else embedder(query)
     retrieved = retriever(
-        embedder(query),
+        embedding,
         n_results=GRAFT_N_RESULTS,
         retrieval_depth=decision.retrieval_depth,
     )
     module_results: list[ModuleResult] = [
         registry[name](request_id, query, retrieved) for name in activated if name in registry
     ]
-    final = synthesize(request_id, query, retrieved, module_results)
+    if llm_client is not None:
+        final = synthesize(
+            request_id,
+            query,
+            retrieved,
+            module_results,
+            llm_client=llm_client,
+            max_context_chunks=GRAFT_N_RESULTS,
+        )
+    else:
+        final = synthesize(request_id, query, retrieved, module_results)
     final["retrieval"] = retrieved
     final["module_results"] = [r.to_dict() for r in module_results]
     final["routing"] = decision.to_dict()
@@ -514,27 +527,87 @@ def _setup_modules(setup: AblationSetup | None, activated: list[str]) -> list[st
     return [name for name in names if name not in setup.disabled_modules]
 
 
-@contextmanager
-def _baseline_retriever(retriever: Retriever | None) -> Iterator[None]:
-    """Temporarily swap the ``retrieve`` that :func:`baseline.run_baseline` calls.
+def _timed_retriever(retriever: Retriever, timings_ms: list[float]) -> Retriever:
+    """Wrap *retriever* to capture retrieval-only wall-clock ms without altering calls."""
 
-    ``run_baseline`` has no retriever parameter, so injecting one means
-    rebinding ``baseline.retrieve`` for the duration of the run.
-    ``None`` leaves it unchanged. The original binding is restored on exit,
-    including when the body raises; the exception propagates. This changes
-    module-wide state, so overlapping uses are not isolated.
-    """
-    import baseline as baseline_module
+    def _wrapped(query_embedding: list[float], **kwargs: Any) -> list[dict[str, Any]]:
+        hits, ms = measure_latency(retriever, query_embedding, **kwargs)
+        timings_ms.append(ms)
+        return cast(list[dict[str, Any]], hits)
 
-    if retriever is None:
-        yield
-        return
-    original = baseline_module.retrieve
-    baseline_module.retrieve = retriever
-    try:
-        yield
-    finally:
-        baseline_module.retrieve = original
+    return _wrapped
+
+
+def bootstrap_speedup_ci(
+    baseline_latencies: Sequence[float],
+    graft_latencies: Sequence[float],
+    *,
+    n_bootstrap: int = 2000,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, float]:
+    """Return speedup = mean(baseline) / mean(graft) with paired bootstrap 95% CI."""
+    if not baseline_latencies or len(baseline_latencies) != len(graft_latencies):
+        return {"speedup": 0.0, "ci_95_low": 0.0, "ci_95_high": 0.0}
+
+    graft_mean = sum(graft_latencies) / len(graft_latencies)
+    base_mean = sum(baseline_latencies) / len(baseline_latencies)
+    point = (base_mean / graft_mean) if graft_mean > 0 else 0.0
+
+    rng = random.Random(seed)
+    n = len(graft_latencies)
+    ratios: list[float] = []
+    for _ in range(n_bootstrap):
+        indices = [rng.randrange(n) for _ in range(n)]
+        b_sum = sum(baseline_latencies[i] for i in indices)
+        g_sum = sum(graft_latencies[i] for i in indices)
+        if g_sum > 0:
+            ratios.append(b_sum / g_sum)
+    if not ratios:
+        return {"speedup": round(point, 4), "ci_95_low": 0.0, "ci_95_high": 0.0}
+
+    ratios.sort()
+    low_idx = int(0.025 * (len(ratios) - 1))
+    high_idx = int(0.975 * (len(ratios) - 1))
+    return {
+        "speedup": round(point, 4),
+        "ci_95_low": round(ratios[low_idx], 4),
+        "ci_95_high": round(ratios[high_idx], 4),
+    }
+
+
+def _timed_llm_client(
+    llm_client: Any,
+    ttft_out: list[float | None],
+    total_out: list[float | None],
+) -> Any:
+    """Wrap an LLM callable/client to record TTFT (for iterables) and total LLM ms."""
+    if llm_client is None:
+        ttft_out.append(None)
+        total_out.append(None)
+        return None
+    fn = llm_client if callable(llm_client) else llm_client.generate
+
+    def _wrapped(prompt: str) -> str:
+        start = time.perf_counter()
+        raw = fn(prompt)
+        if not isinstance(raw, str) and hasattr(raw, "__iter__"):
+            chunks: list[str] = []
+            first_seen = False
+            for part in raw:
+                if not first_seen:
+                    ttft_out.append(round((time.perf_counter() - start) * 1000.0, 3))
+                    first_seen = True
+                chunks.append(str(part))
+            if not first_seen:
+                ttft_out.append(round((time.perf_counter() - start) * 1000.0, 3))
+            total_out.append(round((time.perf_counter() - start) * 1000.0, 3))
+            return "".join(chunks)
+        elapsed = round((time.perf_counter() - start) * 1000.0, 3)
+        ttft_out.append(elapsed)
+        total_out.append(elapsed)
+        return str(raw)
+
+    return _wrapped
 
 
 def _mean(values: list[float]) -> float:
@@ -577,6 +650,8 @@ def run_benchmark(
     retriever: Retriever | None = None,
     seed: int = DEFAULT_SEED,
     log_to_db: bool = True,
+    baseline_n_results: int = GRAFT_N_RESULTS,
+    synthesis_llm_client: Any = None,
     judge_client: Any = None,
     judge_llm: Any = None,
     llm_judge: Any = None,
@@ -586,29 +661,30 @@ def run_benchmark(
     evaluator: Any = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Run GRAFT and baseline on *records* and return the results dict.
+    """Run GRAFT, flat_rag_leaf, and flat_hybrid on *records* and return results.
 
     ``embedder`` / ``retriever`` default to the real
     :func:`embeddings.embed_text` / :func:`retrieval.retrieve`. Pass fakes to
     run with no network and no vector store.
 
-    Return the seed, query count, metric definitions, per-query scores, and
-    aggregate means for both systems. Latency includes query embedding and
-    answer generation but excludes the initial ``embedder("warm-up")`` call.
-    Empty input still warms up the embedder and returns zero aggregate metrics.
-
-    Reset Python's global RNG and NumPy's when available to ``seed``; their
-    previous states are not restored. Temporarily replace the baseline's
-    module-wide retriever, restoring it even on failure. Errors from seeding,
-    warm-up, or either pipeline propagate without returning partial results.
+    Query embedding is measured once per query (after ``embedder("warm-up")``)
+    and shared across systems so the benchmark compares retrieval, module, and
+    synthesis latency cleanly without re-embedding the same query three times.
     """
     _seed_rngs(seed)
 
     if embedder is None:
         from embeddings import embed_text as embedder  # type: ignore[assignment]
+    using_default_retriever = retriever is None
     if retriever is None:
         from retrieval import retrieve as retriever  # type: ignore[assignment]
     assert embedder is not None and retriever is not None
+
+    leaf_collection = kwargs.pop("leaf_collection_name", None)
+    if using_default_retriever and leaf_collection is None:
+        from indexing.pipeline import ensure_leaf_collection
+
+        leaf_collection = ensure_leaf_collection()
 
     resolved_judge_client = _judge_client_from_kwargs(
         {
@@ -623,123 +699,155 @@ def run_benchmark(
         }
     )
 
-    from baseline import run_baseline
+    from baseline import run_flat_hybrid, run_flat_rag_leaf
 
     registry = _module_registry()
-    embedder("warm-up")  # keep one-off model load out of the first query's latency
+    embedder("warm-up")  # keep one-off model load out of per-query embedding latency
 
     per_query: list[dict[str, Any]] = []
-    with _baseline_retriever(retriever):
-        for idx, rec in enumerate(records, start=1):
-            graft_out, graft_ms = measure_latency(
-                run_graft, f"bench_{idx:04d}_graft", rec.query, embedder, retriever, registry
+    for idx, rec in enumerate(records, start=1):
+        query_embedding, embed_ms = measure_latency(embedder, rec.query)
+
+        def _exec_system(
+            system_name: str,
+            fn: Callable[..., dict[str, Any]],
+            *args: Any,
+            record: BenchmarkRecord = rec,
+            query_embed_ms: float = embed_ms,
+            **kw: Any,
+        ) -> dict[str, Any]:
+            ret_times: list[float] = []
+            ttft_times: list[float | None] = []
+            llm_times: list[float | None] = []
+            timed_ret = _timed_retriever(retriever, ret_times)
+            timed_llm = _timed_llm_client(synthesis_llm_client, ttft_times, llm_times)
+
+            out, pipeline_ms = measure_latency(
+                fn, *args, retriever=timed_ret, llm_client=timed_llm, **kw
             )
-            graft_row_id = (
+            total_ms = query_embed_ms + pipeline_ms
+            retrieval_ms = sum(ret_times)
+            llm_ttft_ms = ttft_times[-1] if ttft_times else None
+            llm_total_ms = llm_times[-1] if llm_times else None
+
+            row_id = (
                 _safe_log_benchmark_query(
-                    query_text=rec.query,
-                    system="benchmark_graft",
-                    latency_ms=round(graft_ms, 3),
-                    modules_fired=list(graft_out["routing"]["activated_modules"]),
-                    retrieval_depth=str(graft_out["routing"]["retrieval_depth"]),
+                    query_text=record.query,
+                    system=f"benchmark_{system_name}",
+                    latency_ms=round(total_ms, 3),
+                    modules_fired=[m["module"] for m in out["module_results"]],
+                    retrieval_depth=(
+                        str(out["routing"]["retrieval_depth"]) if "routing" in out else None
+                    ),
                 )
                 if log_to_db
                 else None
             )
-            base_out, base_ms = measure_latency(
-                lambda q=rec.query, i=idx: run_baseline(f"bench_{i:04d}_base", q, embedder(q))
-            )
-            base_row_id = (
-                _safe_log_benchmark_query(
-                    query_text=rec.query,
-                    system="benchmark_baseline",
-                    latency_ms=round(base_ms, 3),
-                    modules_fired=[m["module"] for m in base_out["module_results"]],
-                    retrieval_depth=None,
-                )
-                if log_to_db
-                else None
-            )
-            graft_score, graft_skipped = _judge_and_persist(
-                query=rec.query,
-                expected_answer=rec.expected_answer,
-                answer=graft_out["answer"],
+            score, skipped = _judge_and_persist(
+                query=record.query,
+                expected_answer=record.expected_answer,
+                answer=out["answer"],
                 judge_client=resolved_judge_client,
-                row_id=graft_row_id,
+                row_id=row_id,
                 log_to_db=log_to_db,
             )
-            base_score, base_skipped = _judge_and_persist(
-                query=rec.query,
-                expected_answer=rec.expected_answer,
-                answer=base_out["answer"],
-                judge_client=resolved_judge_client,
-                row_id=base_row_id,
-                log_to_db=log_to_db,
-            )
-            _metric_aliases_store({}, graft_score, graft_skipped)
-            graft_judge = {
-                "judge_score": graft_score,
-                "llm_judge_score": graft_score,
-                "semantic_score": graft_score,
-                "answer_quality": graft_score,
-                "answer_quality_score": graft_score,
-                "judge": graft_score,
-                "llm_judge": graft_score,
-                "quality_score": graft_score,
-                "judge_skipped": graft_skipped,
-                "llm_judge_skipped": graft_skipped,
+            entry: dict[str, Any] = {
+                **_score(out["answer"], out["retrieval"], out["module_results"], record, total_ms),
+                "embed_ms": round(query_embed_ms, 3),
+                "retrieval_ms": round(retrieval_ms, 3),
+                "llm_ttft_ms": llm_ttft_ms,
+                "llm_total_ms": llm_total_ms,
+                "pipeline_ms": round(pipeline_ms, 3),
+                "modules": [m["module"] for m in out["module_results"]],
+                "judge_score": score,
+                "llm_judge_score": score,
+                "semantic_score": score,
+                "answer_quality": score,
+                "answer_quality_score": score,
+                "judge": score,
+                "llm_judge": score,
+                "quality_score": score,
+                "judge_skipped": skipped,
+                "llm_judge_skipped": skipped,
             }
-            base_judge = {
-                "judge_score": base_score,
-                "llm_judge_score": base_score,
-                "semantic_score": base_score,
-                "answer_quality": base_score,
-                "answer_quality_score": base_score,
-                "judge": base_score,
-                "llm_judge": base_score,
-                "quality_score": base_score,
-                "judge_skipped": base_skipped,
-                "llm_judge_skipped": base_skipped,
+            if "routing" in out:
+                entry["complexity"] = out["routing"]["complexity"]
+                entry["retrieval_depth"] = out["routing"]["retrieval_depth"]
+            return entry
+
+        graft_entry = _exec_system(
+            "graft",
+            run_graft,
+            f"bench_{idx:04d}_graft",
+            rec.query,
+            embedder,
+            registry=registry,
+            query_embedding=query_embedding,
+        )
+        flat_leaf_entry = _exec_system(
+            "flat_rag_leaf",
+            run_flat_rag_leaf,
+            f"bench_{idx:04d}_flat_rag_leaf",
+            rec.query,
+            query_embedding,
+            n_results=baseline_n_results,
+            collection_name=leaf_collection,
+            max_context_chunks=baseline_n_results,
+        )
+        flat_hybrid_entry = _exec_system(
+            "flat_hybrid",
+            run_flat_hybrid,
+            f"bench_{idx:04d}_flat_hybrid",
+            rec.query,
+            query_embedding,
+            n_results=baseline_n_results,
+            collection_name=leaf_collection,
+            max_context_chunks=baseline_n_results,
+        )
+        per_query.append(
+            {
+                "line_number": rec.line_number,
+                "query": rec.query,
+                "expected_answer": rec.expected_answer,
+                "relevant_chunk_ids": list(rec.relevant_chunk_ids),
+                "graft": graft_entry,
+                "flat_rag_leaf": flat_leaf_entry,
+                "flat_hybrid": flat_hybrid_entry,
             }
-            per_query.append(
-                {
-                    "line_number": rec.line_number,
-                    "query": rec.query,
-                    "expected_answer": rec.expected_answer,
-                    "relevant_chunk_ids": list(rec.relevant_chunk_ids),
-                    "graft": {
-                        **_score(
-                            graft_out["answer"],
-                            graft_out["retrieval"],
-                            graft_out["module_results"],
-                            rec,
-                            graft_ms,
-                        ),
-                        "complexity": graft_out["routing"]["complexity"],
-                        "retrieval_depth": graft_out["routing"]["retrieval_depth"],
-                        "modules": graft_out["routing"]["activated_modules"],
-                        **graft_judge,
-                    },
-                    "baseline": {
-                        **_score(
-                            base_out["answer"],
-                            base_out["retrieval"],
-                            base_out["module_results"],
-                            rec,
-                            base_ms,
-                        ),
-                        "modules": [m["module"] for m in base_out["module_results"]],
-                        **base_judge,
-                    },
-                }
-            )
+        )
+
+    systems = ("graft", "flat_rag_leaf", "flat_hybrid")
+    agg = {sys_name: aggregate(per_query, sys_name) for sys_name in systems}
+
+    def _opt_mean(values: list[float | None]) -> float | None:
+        present = [v for v in values if v is not None]
+        return _mean(present) if present else None
+
+    latency_breakdown = {
+        sys_name: {
+            "embed_ms": _mean([q[sys_name]["embed_ms"] for q in per_query]),
+            "retrieval_ms": _mean([q[sys_name]["retrieval_ms"] for q in per_query]),
+            "pipeline_ms": _mean([q[sys_name]["pipeline_ms"] for q in per_query]),
+            "llm_ttft_ms": _opt_mean([q[sys_name]["llm_ttft_ms"] for q in per_query]),
+            "llm_total_ms": _opt_mean([q[sys_name]["llm_total_ms"] for q in per_query]),
+            "total_ms": _mean([q[sys_name]["latency_ms"] for q in per_query]),
+        }
+        for sys_name in systems
+    }
+
+    graft_lats = [q["graft"]["latency_ms"] for q in per_query]
+    flat_leaf_lats = [q["flat_rag_leaf"]["latency_ms"] for q in per_query]
+    flat_hybrid_lats = [q["flat_hybrid"]["latency_ms"] for q in per_query]
 
     return {
         "seed": seed,
         "n_queries": len(per_query),
         "metric_definitions": METRIC_DEFINITIONS,
-        "aggregate": {
-            "graft": aggregate(per_query, "graft"),
-            "baseline": aggregate(per_query, "baseline"),
+        "aggregate": agg,
+        "latency_breakdown": latency_breakdown,
+        "speedup": {
+            "flat_rag_leaf_over_graft": bootstrap_speedup_ci(flat_leaf_lats, graft_lats, seed=seed),
+            "flat_hybrid_over_graft": bootstrap_speedup_ci(flat_hybrid_lats, graft_lats, seed=seed),
         },
         "per_query": per_query,
     }
@@ -977,25 +1085,25 @@ def run_ablation(
 # Output
 # --------------------------------------------------------------------------- #
 def format_summary(results: dict[str, Any]) -> str:
-    """Render the per-query and aggregate console tables."""
+    """Render per-query, aggregate, latency-breakdown, and speedup tables."""
     lines: list[str] = []
     header = (
-        f"{'#':>3}  {'query':<44} {'tier':<8} "
-        f"{'F1 g/b':>11} {'ms g/b':>15} {'mods g/b':>9} {'P@5 g/b':>11}"
+        f"{'#':>3}  {'query':<40} {'tier':<8} "
+        f"{'F1 g/fl/fh':>17} {'ms g/fl/fh':>23} {'P@5 g/fl/fh':>17}"
     )
     lines += [header, "-" * len(header)]
     for i, q in enumerate(results["per_query"], start=1):
-        g, b = q["graft"], q["baseline"]
-        text = q["query"] if len(q["query"]) <= 44 else q["query"][:41] + "..."
+        g, fl, fh = q["graft"], q["flat_rag_leaf"], q["flat_hybrid"]
+        text = q["query"] if len(q["query"]) <= 40 else q["query"][:37] + "..."
         lines.append(
-            f"{i:>3}  {text:<44} {g['complexity']:<8} "
-            f"{g['accuracy_f1']:>5.2f}/{b['accuracy_f1']:<5.2f} "
-            f"{g['latency_ms']:>7.1f}/{b['latency_ms']:<7.1f} "
-            f"{g['modules_fired']:>4}/{b['modules_fired']:<4} "
-            f"{g['precision_at_5']:>5.2f}/{b['precision_at_5']:<5.2f}"
+            f"{i:>3}  {text:<40} {g['complexity']:<8} "
+            f"{g['accuracy_f1']:>5.2f}/{fl['accuracy_f1']:>5.2f}/{fh['accuracy_f1']:<5.2f} "
+            f"{g['latency_ms']:>7.1f}/{fl['latency_ms']:>7.1f}/{fh['latency_ms']:<7.1f} "
+            f"{g['precision_at_5']:>5.2f}/{fl['precision_at_5']:>5.2f}/{fh['precision_at_5']:<5.2f}"
         )
 
     agg = results["aggregate"]
+    lat = results.get("latency_breakdown", {})
     rows = (
         ("Accuracy (token F1)", "accuracy_f1", "{:.3f}"),
         ("Avg latency (ms)", "latency_ms", "{:.1f}"),
@@ -1005,19 +1113,44 @@ def format_summary(results: dict[str, Any]) -> str:
     lines += [
         "",
         f"Aggregate over {results['n_queries']} queries (seed={results['seed']})",
-        f"{'Metric':<24} {'GRAFT':>10} {'Baseline':>10}",
-        "-" * 46,
+        f"{'Metric':<24} {'GRAFT':>10} {'FlatLeaf':>10} {'FlatHybrid':>11}",
+        "-" * 58,
     ]
     for label, key, fmt in rows:
-        graft_cell = fmt.format(agg["graft"][key])
-        base_cell = fmt.format(agg["baseline"][key])
-        lines.append(f"{label:<24} {graft_cell:>10} {base_cell:>10}")
+        g_cell = fmt.format(agg["graft"][key])
+        fl_cell = fmt.format(agg["flat_rag_leaf"][key])
+        fh_cell = fmt.format(agg["flat_hybrid"][key])
+        lines.append(f"{label:<24} {g_cell:>10} {fl_cell:>10} {fh_cell:>11}")
+
+    for label, key in (
+        ("Embed latency (ms)", "embed_ms"),
+        ("Retrieval latency (ms)", "retrieval_ms"),
+        ("LLM TTFT (ms)", "llm_ttft_ms"),
+        ("LLM total (ms)", "llm_total_ms"),
+    ):
+        g_val = lat.get("graft", {}).get(key)
+        fl_val = lat.get("flat_rag_leaf", {}).get(key)
+        fh_val = lat.get("flat_hybrid", {}).get(key)
+        g_cell = "-" if g_val is None else f"{g_val:.1f}"
+        fl_cell = "-" if fl_val is None else f"{fl_val:.1f}"
+        fh_cell = "-" if fh_val is None else f"{fh_val:.1f}"
+        lines.append(f"{label:<24} {g_cell:>10} {fl_cell:>10} {fh_cell:>11}")
+
     # Report the LLM judge alongside token F1, clearly marked when skipped.
     gscore = agg["graft"].get("judge_score")
-    bscore = agg["baseline"].get("judge_score")
+    flscore = agg["flat_rag_leaf"].get("judge_score")
+    fhscore = agg["flat_hybrid"].get("judge_score")
     gcell = "skipped" if gscore is None else f"{gscore:.3f}"
-    bcell = "skipped" if bscore is None else f"{bscore:.3f}"
-    lines.append(f"{'Judge score (0-3)':<24} {gcell:>10} {bcell:>10}")
+    flcell = "skipped" if flscore is None else f"{flscore:.3f}"
+    fhcell = "skipped" if fhscore is None else f"{fhscore:.3f}"
+    lines.append(f"{'Judge score (0-3)':<24} {gcell:>10} {flcell:>10} {fhcell:>11}")
+
+    sp = results.get("speedup", {}).get("flat_rag_leaf_over_graft", {})
+    if sp:
+        lines.append(
+            f"Speedup (flat_rag_leaf / graft): {sp.get('speedup', 0.0):.2f}x "
+            f"(95% CI: [{sp.get('ci_95_low', 0.0):.2f}x, {sp.get('ci_95_high', 0.0):.2f}x])"
+        )
     return "\n".join(lines)
 
 

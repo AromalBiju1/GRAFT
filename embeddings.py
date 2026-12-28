@@ -164,6 +164,11 @@ def collection_name(base: str | None = None) -> str:
     return f"{base}_{slug}_{embedding_dim()}"
 
 
+def leaf_collection_name(base: str | None = None) -> str:
+    """Chroma collection name storing only level-0 leaf chunks for unfiltered HNSW."""
+    return f"{collection_name(base)}_leaves"
+
+
 # ``embed_text`` stays a plain ``str -> vector`` callable so every existing
 # ``embedding_fn`` caller keeps working, but it carries the batch entry point as
 # an attribute. The indexing builder checks for it and encodes a whole document
@@ -178,5 +183,6 @@ __all__ = [
     "embed_text",
     "embed_texts",
     "embedding_dim",
+    "leaf_collection_name",
     "reset_model_cache",
 ]

@@ -31,7 +31,13 @@ from indexing.config import (
 )
 from indexing.tree_node import TreeNode
 
-__all__ = ["existing_document_ids", "index_document", "main", "persist_tree_nodes"]
+__all__ = [
+    "ensure_leaf_collection",
+    "existing_document_ids",
+    "index_document",
+    "main",
+    "persist_tree_nodes",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -92,14 +98,16 @@ def persist_tree_nodes(
     *,
     persist_path: Path | str | None = None,
     collection_name: str | None = None,
+    persist_leaves: bool = True,
 ) -> None:
-    """Upsert *nodes* into the configured Chroma collection.
+    """Upsert *nodes* into the configured Chroma collection (and leaves-only companion).
 
     Raises:
         RuntimeError: if chromadb / the vector store is unavailable. Indexing
             that silently succeeds without persisting would produce a tree that
             retrieval can never see, so this fails loudly instead.
     """
+    from embeddings import leaf_collection_name
     from indexing.store import persist_tree_nodes as _persist
 
     # Imported lazily: `vector_store` re-exports from `indexing.vector_store`,
@@ -107,13 +115,30 @@ def persist_tree_nodes(
     # indexing -> pipeline -> vector_store -> indexing.
     from vector_store import ChromaVectorStore
 
+    resolved_path = Path(persist_path) if persist_path else settings.chroma_path
+    target_collection = collection_name or default_collection_name()
+
     # Cached store: opening a collection per document was pure overhead during
     # a bulk index. Never closed here -- it is shared.
     store = ChromaVectorStore.shared(
-        persist_path=Path(persist_path) if persist_path else settings.chroma_path,
-        collection_name=collection_name or default_collection_name(),
+        persist_path=resolved_path,
+        collection_name=target_collection,
     )
     _persist(nodes, store)
+
+    if persist_leaves:
+        leaf_nodes = [n for n in nodes if n.is_leaf]
+        if leaf_nodes:
+            leaf_col = (
+                f"{collection_name}_leaves"
+                if collection_name is not None
+                else leaf_collection_name()
+            )
+            leaf_store = ChromaVectorStore.shared(
+                persist_path=resolved_path,
+                collection_name=leaf_col,
+            )
+            _persist(leaf_nodes, leaf_store)
 
 
 def existing_document_ids(
@@ -129,6 +154,56 @@ def existing_document_ids(
         collection_name=collection_name or default_collection_name(),
     )
     return store.list_document_ids()
+
+
+def ensure_leaf_collection(
+    *,
+    persist_path: Path | str | None = None,
+    source_collection_name: str | None = None,
+    target_leaf_collection_name: str | None = None,
+) -> str:
+    """Populate the leaves-only collection from level-0 nodes if it is currently empty."""
+    from embeddings import leaf_collection_name
+    from vector_store import ChromaVectorStore
+
+    resolved_path = Path(persist_path) if persist_path else settings.chroma_path
+    src_name = source_collection_name or default_collection_name()
+    dst_name = target_leaf_collection_name or leaf_collection_name()
+
+    dst_store = ChromaVectorStore.shared(persist_path=resolved_path, collection_name=dst_name)
+    if dst_store._collection.count() > 0:
+        return dst_name
+
+    src_store = ChromaVectorStore.shared(persist_path=resolved_path, collection_name=src_name)
+    raw = src_store._collection.get(
+        where={"level": 0},
+        include=["documents", "embeddings", "metadatas"],
+    )
+    ids = raw.get("ids") or []
+    if not ids:
+        return dst_name
+
+    documents = raw.get("documents")
+    embeddings = raw.get("embeddings")
+    metadatas = raw.get("metadatas")
+    records = [
+        {
+            "chunk_id": cid,
+            "document_id": (meta or {}).get("document_id", ""),
+            "text": doc or "",
+            "embedding": [float(x) for x in emb],
+            "metadata": dict(meta or {}),
+        }
+        for cid, doc, emb, meta in zip(
+            ids,
+            documents if documents is not None else [],
+            embeddings if embeddings is not None else [],
+            metadatas if metadatas is not None else [],
+            strict=False,
+        )
+    ]
+    dst_store.insert_many(records)
+    return dst_name
 
 
 def main() -> None:  # pragma: no cover

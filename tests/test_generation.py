@@ -273,6 +273,23 @@ class TestLLMSynthesis:
 
         assert len(client.call_args.args[0]) <= 900
 
+    def test_synthesize_respects_max_context_chunks_override(self) -> None:
+        context = [passage(f"c{i}", f"passage chunk {i}") for i in range(8)]
+        client = Mock(return_value="Grounded answer")
+
+        synthesize(
+            REQUEST_ID,
+            "q",
+            context,
+            [],
+            llm_client=client,
+            max_context_chunks=8,
+        )
+
+        prompt = client.call_args.args[0]
+        for i in range(8):
+            assert f"passage chunk {i}" in prompt
+
 
 class TestProviderFactory:
     @pytest.mark.parametrize("provider", ["gemini", "openai"])
