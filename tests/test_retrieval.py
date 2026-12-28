@@ -136,3 +136,39 @@ class TestShape:
         for hit in retrieve(embed_text("ports"), n_results=3, retrieval_depth=1):
             assert {"chunk_id", "text", "distance", "score", "metadata"} <= set(hit)
             assert isinstance(hit["metadata"], dict)
+
+
+class TestDenseCacheHotPath:
+    def test_leaf_retrieval_performs_zero_chroma_level_filter_queries(
+        self, collection: Path
+    ) -> None:
+        from unittest.mock import patch
+
+        from vector_store import ChromaVectorStore
+
+        # Warm the store snapshot once, then verify hot-path queries touch neither
+        # collection.query (no where={"level": 0}) nor collection.get (no full scan).
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path,
+            collection_name=settings.chroma_collection + "_stub_16",
+        )
+        q_vec = embed_text("reliable delivery")
+        _ = retrieve(q_vec, n_results=5, retrieval_depth=0)
+
+        with (
+            patch.object(
+                store._collection,
+                "query",
+                side_effect=AssertionError("collection.query must not be called"),
+            ),
+            patch.object(
+                store._collection,
+                "get",
+                side_effect=AssertionError("collection.get must not be called"),
+            ),
+        ):
+            for depth in (0, 1, 2, 99):
+                hits = retrieve(q_vec, n_results=5, retrieval_depth=depth)
+                assert hits
+                if depth == 0:
+                    assert {h["metadata"]["level"] for h in hits} == {0}
