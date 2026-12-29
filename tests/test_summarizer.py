@@ -246,5 +246,88 @@ class BuildTreeLayersTests(unittest.TestCase):
         self.assertEqual(root.text, "ROOT SUMMARY")
 
 
+class ClusteringScalabilityTests(unittest.TestCase):
+    def test_oversized_cluster_is_split_under_max_cluster_size(self) -> None:
+        from indexing.summarizer import RecursiveSummarizer
+        from indexing.tree_node import TreeNode
+
+        # 20 distinct-text leaves with identical embeddings -> would collapse to one
+        # cluster or sequential chunks; test _split_oversized_clusters directly and via build.
+        leaves = [
+            TreeNode(
+                node_id=f"leaf_{i:02d}",
+                text=f"Detailed evidence block {i} " + ("x" * 200),
+                level=0,
+                embedding=[float(i % 2), float(1 - (i % 2)), 0.1 * i, 0.5],
+                metadata={"document_id": "doc_cap"},
+            )
+            for i in range(20)
+        ]
+        summarizer = RecursiveSummarizer(
+            lambda prompt: "Summary: " + prompt[:40],
+            min_cluster_size=3,
+            max_cluster_size=6,
+        )
+        clusters = summarizer._cluster_nodes(leaves)
+        self.assertTrue(clusters)
+        self.assertEqual(sum(len(c) for c in clusters), 20)
+        for cluster in clusters:
+            self.assertLessEqual(len(cluster), 6)
+
+    def test_high_dimensional_pca_gmm_and_concurrency_with_cache(self) -> None:
+        import math
+        import threading
+
+        from indexing.summarizer import RecursiveSummarizer
+        from indexing.tree_node import TreeNode
+
+        dim = 384
+        leaves = []
+        for i in range(18):
+            vec = [0.0] * dim
+            vec[(i // 3) * 10] = 1.0
+            vec[(i // 3) * 10 + 1] = math.sin(i + 1)
+            leaves.append(
+                TreeNode(
+                    node_id=f"hd_{i:02d}",
+                    text=f"High dimensional node {i} content.",
+                    level=0,
+                    embedding=vec,
+                    metadata={"document_id": "doc_hd"},
+                )
+            )
+
+        lock = threading.Lock()
+        calls: list[str] = []
+
+        def thread_safe_llm(prompt: str) -> str:
+            with lock:
+                calls.append(prompt)
+            return f"Concise summary {len(calls)}"
+
+        summarizer = RecursiveSummarizer(
+            thread_safe_llm,
+            min_cluster_size=3,
+            max_cluster_size=8,
+            cluster_method="gmm",
+            summary_concurrency=4,
+        )
+        nodes = summarizer.build_tree_layers(leaves)
+        l1 = [n for n in nodes if n.level == 1]
+        self.assertGreaterEqual(len(l1), 2)
+        for s in l1:
+            self.assertLessEqual(len(s.child_ids), 8)
+        roots = [n for n in nodes if n.parent_id is None]
+        self.assertEqual(len(roots), 1)
+
+        # Second identical summarization reuses SHA-256 summary cache for L1 clusters.
+        prev_calls = len(calls)
+        cached_text = summarizer._summarize_cluster_text(
+            [n for n in leaves if n.node_id in set(l1[0].child_ids)]
+        )
+        self.assertEqual(cached_text, l1[0].text)
+        self.assertEqual(len(calls), prev_calls)
+
+
 if __name__ == "__main__":
     unittest.main()

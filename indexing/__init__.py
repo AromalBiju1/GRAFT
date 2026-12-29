@@ -23,6 +23,7 @@ Typical use:
 from indexing.builder import build_tree, build_tree_from_chunks, index_documents
 from indexing.chunker import chunk_text, count_tokens
 from indexing.ingest import DocumentParsingError, ingest_document, parse_document
+from indexing.llm_summary import SummaryLLMClient
 from indexing.pipeline import index_document
 from indexing.prompts import SUMMARIZATION_PROMPT, format_summarization_prompt
 from indexing.store import persist_tree_nodes
@@ -35,6 +36,7 @@ __all__ = [
     "DocumentParsingError",
     "RecursiveSummarizer",
     "SUMMARIZATION_PROMPT",
+    "SummaryLLMClient",
     "TreeNode",
     "build_raptor_tree",
     "build_tree",

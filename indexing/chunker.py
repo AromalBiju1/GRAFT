@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import re
+from collections.abc import Callable
 from functools import lru_cache
 
 import tiktoken
@@ -19,6 +21,33 @@ def _encoding() -> tiktoken.Encoding:
 def count_tokens(text: str) -> int:
     """Count ordinary text, including literal special-token strings."""
     return len(_encoding().encode(text, disallowed_special=()))
+
+
+def _build_span_counter(text: str) -> Callable[[int, int], int]:
+    """Encode *text* once and return an O(log N) span token counter."""
+    encoding = _encoding()
+    tokens = encoding.encode(text, disallowed_special=())
+    _, offsets = encoding.decode_with_offsets(tokens)
+    total = len(offsets)
+
+    def span_tokens(start: int, end: int) -> int:
+        if end <= start:
+            return 0
+        s_i = start
+        while s_i < end and text[s_i].isspace():
+            s_i += 1
+        if s_i >= end:
+            return 0
+        e_i = end
+        while e_i > s_i and text[e_i - 1].isspace():
+            e_i -= 1
+        lo = bisect.bisect_left(offsets, s_i)
+        if lo > 0 and offsets[lo - 1] < s_i and text[offsets[lo - 1] : s_i].isspace():
+            lo -= 1
+        hi = bisect.bisect_left(offsets, e_i)
+        return max(0, min(total, hi) - lo)
+
+    return span_tokens
 
 
 def _boundaries(text: str) -> tuple[list[int], set[int]]:
@@ -53,24 +82,42 @@ def chunk_text(
 
     text = text.strip()
     ends, paragraph_ends = _boundaries(text)
+    if not ends:
+        return []
+    span_tokens = _build_span_counter(text)
     chunks: list[dict] = []
     start = 0
     next_unit = 0
     while next_unit < len(ends):
         fitting: list[int] = []
         for unit in range(next_unit, len(ends)):
-            if count_tokens(text[start : ends[unit]].strip()) > chunk_size:
+            if span_tokens(start, ends[unit]) > chunk_size:
                 break
             fitting.append(unit)
         if fitting:
             preferred = [unit for unit in fitting if ends[unit] in paragraph_ends]
             last = preferred[-1] if preferred else fitting[-1]
+            end = ends[last]
+            value = text[start:end].strip()
+            tok_count = count_tokens(value)
+            # Reconcile rare 1-token BPE leading-whitespace splits without shrinking below 1 unit.
+            while len(fitting) > 1 and tok_count > chunk_size:
+                fitting = [u for u in fitting if u < last]
+                if not fitting:
+                    break
+                preferred = [unit for unit in fitting if ends[unit] in paragraph_ends]
+                last = preferred[-1] if preferred else fitting[-1]
+                end = ends[last]
+                value = text[start:end].strip()
+                tok_count = count_tokens(value)
         else:
             # Drop overlap before emitting an oversized sentence intact.
             start = ends[next_unit - 1] if next_unit else 0
             last = next_unit
-        end = ends[last]
-        value = text[start:end].strip()
+            end = ends[last]
+            value = text[start:end].strip()
+            tok_count = count_tokens(value)
+
         index = len(chunks)
         chunks.append(
             {
@@ -78,7 +125,7 @@ def chunk_text(
                 "document_id": document_id,
                 "text": value,
                 "chunk_index": index,
-                "token_count": count_tokens(value),
+                "token_count": tok_count,
             }
         )
         next_unit = last + 1
@@ -92,14 +139,14 @@ def chunk_text(
                 boundary = ends[unit]
                 if boundary <= start:
                     break
-                suffix_size = count_tokens(text[boundary:end].strip())
-                if count_tokens(text[boundary : ends[next_unit]].strip()) <= chunk_size:
+                suffix_size = span_tokens(boundary, end)
+                if span_tokens(boundary, ends[next_unit]) <= chunk_size:
                     candidates.append(boundary)
                 if suffix_size >= overlap:
                     break
         start = min(
             candidates,
-            key=lambda pos: abs(count_tokens(text[pos:end].strip()) - overlap),
+            key=lambda pos: abs(span_tokens(pos, end) - overlap),
         )
     return chunks
 
