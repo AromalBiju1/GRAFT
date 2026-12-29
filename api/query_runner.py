@@ -73,14 +73,18 @@ def execute_query(
     t0 = time.perf_counter()
 
     # 1. Route
+    from generation import get_tier_budget
+
     decision = route(query_text, retrieval_depth_override=retrieval_depth_override)
+    tier_budget = get_tier_budget(decision.complexity)
+    n_results = tier_budget.n_results if tier_budget is not None else 5
 
     # 2. Retrieve
     q_emb = _embed_query(query_text)
     try:
         retrieved = retrieve(
             q_emb,
-            n_results=5,
+            n_results=n_results,
             retrieval_depth=decision.retrieval_depth,
             filters=filters,
         )
@@ -115,7 +119,17 @@ def execute_query(
                     exc,
                 )
                 active_llm = None
-        final = synthesize(req_id, query_text, retrieved, module_results, llm_client=active_llm)
+        if active_llm is not None:
+            final = synthesize(
+                req_id,
+                query_text,
+                retrieved,
+                module_results,
+                llm_client=active_llm,
+                complexity=decision.complexity,
+            )
+        else:
+            final = synthesize(req_id, query_text, retrieved, module_results)
     except HTTPException:
         raise
     except Exception as exc:

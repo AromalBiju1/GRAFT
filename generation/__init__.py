@@ -7,12 +7,17 @@ Use create_llm_client() explicitly to select a configured external provider.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+import inspect
 import json
+import re
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from modules.base import ModuleResult
+from retrieval import pack_hierarchical_context
 
 MAX_CONTEXT_CHUNKS = 5
 #: Default ceiling for the whole synthesis prompt. Local servers with a small
@@ -25,7 +30,14 @@ MAX_COMPACT_MODULE_CHARS = 500
 #: echoing "Insufficient evidence" back even when the context contained the
 #: answer; without that phrase they answer from context and still decline when
 #: the context is unrelated.
-GROUNDING_INSTRUCTION = "Answer using only the provided context. Do not use outside knowledge."
+GROUNDING_INSTRUCTION = (
+    "Answer concisely using only the provided context. Do not use outside knowledge."
+)
+
+_BOILERPLATE_LINE_RE = re.compile(
+    r"^\s*(?:page\s+\d+(?:\s+of\s+\d+)?|confidential|internal use only)\s*$",
+    re.IGNORECASE,
+)
 
 #: Providers served by an OpenAI-compatible /chat/completions endpoint.
 #: Maps provider name to (base URL setting, model setting, API-key setting).
@@ -43,59 +55,186 @@ _PROVIDER_ALIASES = {
 }
 
 
-def _render_prompt(query: str, passages: str, modules_json: str) -> str:
-    return (
+@dataclass(frozen=True, slots=True)
+class TierPromptBudget:
+    n_results: int
+    max_prompt_chars: int
+    max_tokens: int
+    include_modules: bool
+    compact_modules: bool
+
+
+def get_tier_budget(complexity: str | None) -> TierPromptBudget | None:
+    """Return adaptive retrieval/prompt/decode budgets for *complexity*, or None."""
+    if not complexity:
+        return None
+    from config import settings
+
+    tier = complexity.strip().lower()
+    if tier == "simple":
+        return TierPromptBudget(
+            n_results=settings.simple_n_results,
+            max_prompt_chars=settings.simple_max_prompt_chars,
+            max_tokens=settings.simple_max_tokens,
+            include_modules=False,
+            compact_modules=True,
+        )
+    if tier == "moderate":
+        return TierPromptBudget(
+            n_results=settings.moderate_n_results,
+            max_prompt_chars=settings.moderate_max_prompt_chars,
+            max_tokens=settings.moderate_max_tokens,
+            include_modules=True,
+            compact_modules=True,
+        )
+    if tier == "complex":
+        return TierPromptBudget(
+            n_results=settings.complex_n_results,
+            max_prompt_chars=settings.complex_max_prompt_chars,
+            max_tokens=settings.complex_max_tokens,
+            include_modules=True,
+            compact_modules=True,
+        )
+    return None
+
+
+def count_tokens(text: str) -> int:
+    """Count tokens using cl100k_base (core tiktoken dependency), falling back to len//4."""
+    if not text:
+        return 0
+    try:
+        import tiktoken
+
+        return len(tiktoken.get_encoding("cl100k_base").encode(text, disallowed_special=()))
+    except Exception:
+        return max(1, len(text) // 4)
+
+
+def _clean_prompt_text(text: str) -> str:
+    """Strip boilerplate header/footer lines and collapse redundant blank lines."""
+    if not text:
+        return ""
+    kept = [ln.strip() for ln in text.splitlines() if not _BOILERPLATE_LINE_RE.match(ln)]
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(ln for ln in kept if ln))
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+def _dedup_context(context: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Deduplicate passages by chunk_id and multi-word normalized text up to *limit*."""
+    seen_ids: set[str] = set()
+    seen_hashes: set[str] = set()
+    unique: list[dict[str, Any]] = []
+    for chunk in context:
+        cid = str(chunk.get("chunk_id") or chunk.get("node_id") or "")
+        cleaned = _clean_prompt_text(str(chunk.get("text") or ""))
+        dedup_by_text = bool(cleaned) and (not cid or len(cleaned.split()) > 1)
+        digest = (
+            hashlib.sha256(cleaned.lower().encode("utf-8")).hexdigest() if dedup_by_text else ""
+        )
+        if cid and cid in seen_ids:
+            continue
+        if digest and digest in seen_hashes:
+            continue
+        if cid:
+            seen_ids.add(cid)
+        if digest:
+            seen_hashes.add(digest)
+        item = dict(chunk)
+        item["text"] = cleaned
+        unique.append(item)
+        if len(unique) >= limit:
+            break
+    return unique
+
+
+def _strip_duplicate_module_evidence(
+    module_results: list[dict[str, Any]],
+    selected_context: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Remove passage text from module_results.evidence already present in Retrieved context."""
+    ctx_ids = {
+        str(c.get("chunk_id") or c.get("node_id"))
+        for c in selected_context
+        if c.get("chunk_id") or c.get("node_id")
+    }
+    ctx_texts = {_clean_prompt_text(str(c.get("text") or "")).lower() for c in selected_context}
+    ctx_texts.discard("")
+
+    sanitized: list[dict[str, Any]] = []
+    for mr in module_results:
+        copy = dict(mr)
+        ev_list = copy.get("evidence")
+        if isinstance(ev_list, list):
+            filtered_ev: list[Any] = []
+            for ev in ev_list:
+                if not isinstance(ev, dict):
+                    filtered_ev.append(ev)
+                    continue
+                ev_id = str(ev.get("chunk_id") or ev.get("node_id") or "")
+                ev_text = _clean_prompt_text(str(ev.get("text") or "")).lower()
+                if (ev_id and ev_id in ctx_ids) or (ev_text and ev_text in ctx_texts):
+                    continue
+                filtered_ev.append(ev)
+            copy["evidence"] = filtered_ev
+        sanitized.append(copy)
+    return sanitized
+
+
+def _render_prompt(
+    query: str,
+    passages: str,
+    modules_json: str | None = None,
+) -> str:
+    base = (
         f"{GROUNDING_INSTRUCTION}\n\n"
         f"User query:\n{query}\n\n"
-        f"Retrieved context:\n{passages or '(No context provided)'}\n\n"
-        f"Module results (JSON):\n{modules_json}"
+        f"Retrieved context:\n{passages or '(No context provided)'}"
     )
+    if modules_json is None:
+        return base
+    return f"{base}\n\nModule results (JSON):\n{modules_json}"
 
 
 def _select_passages(
     query: str,
     context: list[dict[str, Any]],
-    modules_json: str,
+    modules_json: str | None,
     budget: int,
     max_context_chunks: int | None = None,
-) -> str:
-    """Add ranked hits until the rendered prompt would exceed ``budget``."""
+) -> tuple[str, list[dict[str, Any]]]:
+    """Select ranked deduplicated hits in a single O(k) length pass."""
     chunk_limit = MAX_CONTEXT_CHUNKS if max_context_chunks is None else max_context_chunks
     if chunk_limit < 1:
         raise ValueError("max_context_chunks must be >= 1")
 
-    selected: list[str] = []
-    for index, chunk in enumerate(context[:chunk_limit], start=1):
+    candidates = _dedup_context(context, chunk_limit)
+    empty_len = len(_render_prompt(query, "", modules_json))
+    overhead = empty_len - len("(No context provided)")
+
+    selected_lines: list[str] = []
+    selected_items: list[dict[str, Any]] = []
+    used = overhead
+
+    for index, chunk in enumerate(candidates, start=1):
         text = str(chunk.get("text") or "")
         entry = f"[{index}] {text}"
-        if selected:
-            candidate = "\n\n".join([*selected, entry])
-            if len(_render_prompt(query, candidate, modules_json)) > budget:
-                break
-            selected.append(entry)
+        sep = 2 if selected_lines else 0
+        if used + sep + len(entry) <= budget:
+            selected_lines.append(entry)
+            selected_items.append(chunk)
+            used += sep + len(entry)
             continue
-
-        if len(_render_prompt(query, entry, modules_json)) <= budget:
-            selected.append(entry)
-            continue
-
-        # The first hit alone is too large: keep as much of it as fits.
-        base = _render_prompt(query, "", modules_json)
-        overhead = len(base) - len("(No context provided)")
-        room = max(1, budget - overhead - len(f"[{index}] "))
-        selected.append(f"[{index}] {text[:room]}")
+        if not selected_lines:
+            room = max(1, budget - overhead - len(f"[{index}] "))
+            selected_lines.append(f"[{index}] {text[:room]}")
+            selected_items.append(chunk)
         break
 
-    return "\n\n".join(selected)
+    return "\n\n".join(selected_lines), selected_items
 
 
 def _compact_modules(module_results: list[dict[str, Any]]) -> str:
-    """Render a small module summary when the full JSON cannot fit the prompt.
-
-    Evidence is omitted because the same passages are already in the retrieval
-    context. Results are shortened rather than cut mid-JSON so the model still
-    receives valid JSON.
-    """
+    """Compact single-line JSON without duplicated evidence objects."""
     compact: list[dict[str, Any]] = []
     for module in module_results:
         item: dict[str, Any] = {}
@@ -109,12 +248,14 @@ def _compact_modules(module_results: list[dict[str, Any]]) -> str:
                 text = value
             else:
                 try:
-                    text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+                    text = json.dumps(
+                        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                    )
                 except (TypeError, ValueError):
                     text = str(value)
             item["result"] = text[:MAX_COMPACT_MODULE_CHARS]
         compact.append(item)
-    return json.dumps(compact, indent=2, sort_keys=True, ensure_ascii=False)
+    return json.dumps(compact, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def build_prompt(
@@ -123,57 +264,53 @@ def build_prompt(
     module_results: list[dict[str, Any]],
     max_chars: int | None = None,
     max_context_chunks: int | None = None,
+    *,
+    complexity: str | None = None,
 ) -> str:
-    """Render already-normalised modules and up to ``max_context_chunks`` hits.
-
-    ``max_chars`` caps the whole prompt. Retrieval hits are added in rank order
-    until the next one would exceed the budget; the first hit is truncated if it
-    cannot fit on its own. If the module JSON alone is too large, a compact
-    summary is tried next, then modules are dropped entirely. This keeps
-    small-context local models (for example a llama.cpp server started with
-    ``--ctx-size 2048``) from rejecting the request outright.
-    """
-    budget = MAX_PROMPT_CHARS if max_chars is None else max(max_chars, 1)
-
-    full_modules = json.dumps(module_results, indent=2, sort_keys=True, ensure_ascii=False)
-    prompt = _render_prompt(
-        query,
-        _select_passages(query, context, full_modules, budget, max_context_chunks),
-        full_modules,
+    """Build a deduplicated, tier-budgeted prompt in O(k) without redundant re-renders."""
+    tier_budget = get_tier_budget(complexity)
+    budget = (
+        max(max_chars, 1)
+        if max_chars is not None
+        else (tier_budget.max_prompt_chars if tier_budget is not None else MAX_PROMPT_CHARS)
     )
-    if len(prompt) <= budget:
-        return prompt
-
-    compact_modules = _compact_modules(module_results)
-    prompt = _render_prompt(
-        query,
-        _select_passages(query, context, compact_modules, budget, max_context_chunks),
-        compact_modules,
+    chunk_limit = (
+        max_context_chunks
+        if max_context_chunks is not None
+        else (tier_budget.n_results if tier_budget is not None else MAX_CONTEXT_CHUNKS)
     )
-    if len(prompt) <= budget:
-        return prompt
 
-    no_modules = "[]"
-    prompt = _render_prompt(
-        query,
-        _select_passages(query, context, no_modules, budget, max_context_chunks),
-        no_modules,
+    ordered_context = pack_hierarchical_context(
+        context,
+        complexity=complexity,
+        max_chunks=chunk_limit,
     )
-    if len(prompt) <= budget:
-        return prompt
 
-    # Even the query alone is too long. Truncate it and spend any remaining
-    # room on retrieval context rather than returning an oversized prompt.
-    base = _render_prompt("", "", no_modules)
+    if tier_budget is not None and not tier_budget.include_modules:
+        passages, _ = _select_passages(query, ordered_context, None, budget, chunk_limit)
+        return _render_prompt(query, passages, None)[:budget]
+
+    if tier_budget is not None and tier_budget.compact_modules:
+        modules_str = _compact_modules(module_results)
+    else:
+        deduped_for_full = _strip_duplicate_module_evidence(
+            module_results, _dedup_context(ordered_context, chunk_limit)
+        )
+        modules_str = json.dumps(deduped_for_full, indent=2, sort_keys=True, ensure_ascii=False)
+
+    if len(_render_prompt(query, "", modules_str)) > budget:
+        modules_str = _compact_modules(module_results)
+    if len(_render_prompt(query, "", modules_str)) > budget:
+        modules_str = "[]"
+
+    base = _render_prompt("", "", modules_str)
     if len(base) >= budget:
         return base[:budget]
-    truncated_query = query[: budget - len(base)]
-    prompt = _render_prompt(
-        truncated_query,
-        _select_passages(truncated_query, context, no_modules, budget, max_context_chunks),
-        no_modules,
-    )
-    return prompt[:budget]
+    if len(_render_prompt(query, "", modules_str)) > budget:
+        query = query[: max(0, budget - len(base))]
+
+    passages, _ = _select_passages(query, ordered_context, modules_str, budget, chunk_limit)
+    return _render_prompt(query, passages, modules_str)[:budget]
 
 
 def _create_http_client(provider: str) -> Callable[[str], str]:
@@ -206,12 +343,14 @@ def _create_http_client(provider: str) -> Callable[[str], str]:
         headers["Authorization"] = f"Bearer {key}"
     timeout = float(settings.llm_timeout_seconds)
 
-    def generate(prompt: str) -> str:
-        body = {
+    def generate(prompt: str, *, max_tokens: int | None = None) -> str:
+        body: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
         }
+        if max_tokens is not None:
+            body["max_tokens"] = int(max_tokens)
         try:
             import httpx
 
@@ -262,13 +401,20 @@ def create_llm_client() -> Callable[[str], str]:
         raise RuntimeError(f"Could not initialise the {provider} LLM client.") from None
     model = settings.gemini_model if provider == "gemini" else settings.openai_model
 
-    def generate(prompt: str) -> str:
+    def generate(prompt: str, *, max_tokens: int | None = None) -> str:
         try:
             if provider == "gemini":
-                text = client.models.generate_content(model=model, contents=prompt).text
+                cfg = {"max_output_tokens": int(max_tokens)} if max_tokens is not None else None
+                gem_kwargs: dict[str, Any] = {"config": cfg} if cfg is not None else {}
+                text = client.models.generate_content(
+                    model=model, contents=prompt, **gem_kwargs
+                ).text
             else:
+                oai_kwargs: dict[str, Any] = {}
+                if max_tokens is not None:
+                    oai_kwargs["max_tokens"] = int(max_tokens)
                 response = client.chat.completions.create(
-                    model=model, messages=[{"role": "user", "content": prompt}]
+                    model=model, messages=[{"role": "user", "content": prompt}], **oai_kwargs
                 )
                 text = response.choices[0].message.content
         except Exception:
@@ -285,6 +431,16 @@ def create_llm_client() -> Callable[[str], str]:
     return generate
 
 
+def _supports_max_tokens(fn: Callable[..., Any]) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "max_tokens" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 def synthesize(
     request_id: str,
     query: str,
@@ -292,6 +448,8 @@ def synthesize(
     module_results: Sequence[ModuleResult | dict[str, Any]],
     llm_client: Any = None,
     max_context_chunks: int | None = None,
+    *,
+    complexity: str | None = None,
 ) -> dict[str, Any]:
     """Build a final response dict compatible with docs/interfaces.md section 9.
 
@@ -333,15 +491,25 @@ def synthesize(
             raise TypeError("llm_client must be callable or expose .generate(prompt)")
         from config import settings
 
+        tier_budget = get_tier_budget(complexity)
+        max_chars = (
+            min(settings.llm_max_prompt_chars, tier_budget.max_prompt_chars)
+            if tier_budget is not None
+            else settings.llm_max_prompt_chars
+        )
         prompt = build_prompt(
             query,
             context,
             normalised,
-            max_chars=settings.llm_max_prompt_chars,
+            max_chars=max_chars,
             max_context_chunks=max_context_chunks,
+            complexity=complexity,
         )
         try:
-            llm_answer = generate(prompt)
+            if tier_budget is not None and _supports_max_tokens(generate):
+                llm_answer = generate(prompt, max_tokens=tier_budget.max_tokens)
+            else:
+                llm_answer = generate(prompt)
         except Exception:
             raise RuntimeError("LLM answer synthesis failed.") from None
         if not isinstance(llm_answer, str) or not llm_answer.strip():
@@ -378,4 +546,11 @@ def synthesize(
     return {"request_id": request_id, "answer": answer, "evidence": evidence}
 
 
-__all__ = ["build_prompt", "create_llm_client", "synthesize"]
+__all__ = [
+    "TierPromptBudget",
+    "build_prompt",
+    "count_tokens",
+    "create_llm_client",
+    "get_tier_budget",
+    "synthesize",
+]

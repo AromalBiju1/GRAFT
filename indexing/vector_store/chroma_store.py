@@ -8,10 +8,13 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
 import chromadb
 import numpy as np
+
+if TYPE_CHECKING:
+    from chromadb.api.types import Include, Where
 
 DEFAULT_PERSIST_PATH = Path(".graft/chroma")
 DEFAULT_COLLECTION_NAME = "graft_tree_nodes"
@@ -81,7 +84,7 @@ def store_version(persist_path: str | Path, collection_name: str) -> int:
         return _STORE_VERSIONS.get(key, 0)
 
 
-def _is_strict_int(value: Any) -> bool:
+def _is_strict_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
@@ -444,12 +447,16 @@ class ChromaVectorStore:
 
     def _scan_max_level(self) -> int:
         with suppress(Exception):
-            got = self._collection.get(where={"level": {"$gte": 1}}, include=["metadatas"])
-            levels = [
-                int(m["level"])
-                for m in (got.get("metadatas") or [])
-                if m and _is_strict_int(m.get("level"))
-            ]
+            got = self._collection.get(
+                where=cast("Where", {"level": {"$gte": 1}}),
+                include=["metadatas"],
+            )
+            levels: list[int] = []
+            for m in got.get("metadatas") or []:
+                if m:
+                    lvl = m.get("level")
+                    if _is_strict_int(lvl):
+                        levels.append(lvl)
             if levels:
                 return max(levels)
         return 0
@@ -603,7 +610,7 @@ class ChromaVectorStore:
                 out.append(record)
             return out
 
-        include = (
+        include: Include = (
             ["documents", "metadatas", "embeddings"]
             if include_embeddings
             else ["documents", "metadatas"]
