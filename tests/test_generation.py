@@ -481,7 +481,8 @@ class TestHTTPProviders:
         response.raise_for_status = Mock()
         response.json.return_value = {"choices": [{"message": {"content": content}}]}
         post = Mock(return_value=response)
-        monkeypatch.setattr("httpx.post", post)
+        fake_client = SimpleNamespace(post=post, is_closed=False)
+        monkeypatch.setattr("generation.get_http_client", lambda: fake_client)
         return post
 
     def test_groq_dispatch(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -583,7 +584,8 @@ class TestHTTPProviders:
         monkeypatch.setattr(settings, "groq_api_key", "secret-api-key")
         response = Mock()
         response.raise_for_status.side_effect = RuntimeError("secret-api-key")
-        monkeypatch.setattr("httpx.post", Mock(return_value=response))
+        fake_client = SimpleNamespace(post=Mock(return_value=response), is_closed=False)
+        monkeypatch.setattr("generation.get_http_client", lambda: fake_client)
 
         with pytest.raises(RuntimeError, match="LLM request failed") as exc:
             create_llm_client()("prompt")
@@ -597,7 +599,52 @@ class TestHTTPProviders:
         response = Mock()
         response.raise_for_status = Mock()
         response.json.return_value = {"unexpected": "shape"}
-        monkeypatch.setattr("httpx.post", Mock(return_value=response))
+        fake_client = SimpleNamespace(post=Mock(return_value=response), is_closed=False)
+        monkeypatch.setattr("generation.get_http_client", lambda: fake_client)
 
         with pytest.raises(RuntimeError, match="LLM request failed"):
             create_llm_client()("prompt")
+
+    def test_http_providers_reuse_shared_httpx_client_pool(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from generation import close_http_client, get_http_client
+
+        close_http_client()
+        try:
+            first = get_http_client()
+            second = get_http_client()
+            assert first is second
+            assert not first.is_closed
+        finally:
+            close_http_client()
+
+    def test_http_provider_streams_real_tokens(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from contextlib import nullcontext
+
+        from generation import synthesize_stream
+
+        monkeypatch.setattr(settings, "llm_provider", "ollama")
+        monkeypatch.setattr(settings, "ollama_model", "llama3.2:3b")
+        monkeypatch.setattr(settings, "ollama_base_url", "http://127.0.0.1:11434/v1")
+
+        sse_lines = [
+            'data: {"choices":[{"delta":{"content":"Hello"}}]}',
+            "",
+            'data: {"choices":[{"delta":{"content":"  world"}}]}',
+            'data: {"choices":[{"delta":{"content":"\\n!"}}]}',
+            "data: [DONE]",
+        ]
+        stream_resp = Mock()
+        stream_resp.raise_for_status = Mock()
+        stream_resp.iter_lines.return_value = iter(sse_lines)
+        stream_fn = Mock(return_value=nullcontext(stream_resp))
+        fake_client = SimpleNamespace(stream=stream_fn, is_closed=False)
+        monkeypatch.setattr("generation.get_http_client", lambda: fake_client)
+
+        client = create_llm_client()
+        _ev, token_iter = synthesize_stream(
+            REQUEST_ID, "hi", [passage("c0", "ctx")], [], llm_client=client
+        )
+        assert list(token_iter) == ["Hello", "  world", "\n!"]
+        assert stream_fn.call_args.kwargs["json"]["stream"] is True

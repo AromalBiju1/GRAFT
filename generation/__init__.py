@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import importlib
-import inspect
+import importlib.util
 import json
 import re
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -313,12 +314,47 @@ def build_prompt(
     return _render_prompt(query, passages, modules_str)[:budget]
 
 
-def _create_http_client(provider: str) -> Callable[[str], str]:
+import inspect  # noqa: E402
+
+_HTTP_CLIENT: Any | None = None
+_HTTP_CLIENT_LOCK = threading.Lock()
+_HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
+
+
+def get_http_client() -> Any:
+    """Return a shared persistent httpx.Client with connection pooling."""
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is not None and not getattr(_HTTP_CLIENT, "is_closed", False):
+        return _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is None or getattr(_HTTP_CLIENT, "is_closed", False):
+            import httpx
+
+            from config import settings
+
+            _HTTP_CLIENT = httpx.Client(
+                limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+                http2=_HTTP2_AVAILABLE,
+                timeout=float(settings.llm_timeout_seconds),
+            )
+        return _HTTP_CLIENT
+
+
+def close_http_client() -> None:
+    """Close and reset the shared persistent httpx.Client pool."""
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        client = _HTTP_CLIENT
+        _HTTP_CLIENT = None
+    if client is not None:
+        client.close()
+
+
+def _create_http_client(provider: str) -> Callable[..., str]:
     """Build a client for an OpenAI-compatible chat-completions server.
 
-    Used by Groq (hosted) and by Ollama / llama.cpp (local). Only ``httpx``
-    (already a core dependency) is used, so enabling a local model does not
-    require installing a provider SDK.
+    Reuses the shared ``httpx.Client`` connection pool and exposes ``.stream``
+    for real token-by-token SSE streaming.
     """
     from config import settings
 
@@ -352,9 +388,8 @@ def _create_http_client(provider: str) -> Callable[[str], str]:
         if max_tokens is not None:
             body["max_tokens"] = int(max_tokens)
         try:
-            import httpx
-
-            response = httpx.post(url, headers=headers, json=body, timeout=timeout)
+            http_client = get_http_client()
+            response = http_client.post(url, headers=headers, json=body, timeout=timeout)
             response.raise_for_status()
             data = response.json()
             text = data["choices"][0]["message"]["content"]
@@ -366,10 +401,47 @@ def _create_http_client(provider: str) -> Callable[[str], str]:
             raise RuntimeError(f"The {provider} LLM returned an empty response.")
         return text
 
+    def generate_stream(prompt: str, *, max_tokens: int | None = None) -> Iterator[str]:
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+        }
+        if max_tokens is not None:
+            body["max_tokens"] = int(max_tokens)
+        http_client = get_http_client()
+        try:
+            with http_client.stream(
+                "POST", url, headers=headers, json=body, timeout=timeout
+            ) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    raw_line = line.strip()
+                    if not raw_line.startswith("data:"):
+                        continue
+                    payload = raw_line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    chunk = json.loads(payload)
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    token = delta.get("content")
+                    if isinstance(token, str) and token:
+                        yield token
+        except GeneratorExit:
+            return
+        except Exception:
+            raise RuntimeError(f"The {provider} LLM request failed.") from None
+
+    generate.stream = generate_stream  # type: ignore[attr-defined]
     return generate
 
 
-def create_llm_client() -> Callable[[str], str]:
+def create_llm_client() -> Callable[..., str]:
     """Explicitly initialise settings.llm_provider; never called by the fallback.
 
     Gemini and OpenAI use their optional SDKs. Groq, Ollama, and llama.cpp use
@@ -428,6 +500,44 @@ def create_llm_client() -> Callable[[str], str]:
             raise RuntimeError(f"The {provider} LLM returned an empty response.")
         return text
 
+    def generate_stream(prompt: str, *, max_tokens: int | None = None) -> Iterator[str]:
+        stream_obj: Any = None
+        try:
+            if provider == "gemini":
+                cfg = {"max_output_tokens": int(max_tokens)} if max_tokens is not None else None
+                gem_kwargs: dict[str, Any] = {"config": cfg} if cfg is not None else {}
+                stream_obj = client.models.generate_content_stream(
+                    model=model, contents=prompt, **gem_kwargs
+                )
+                for chunk in stream_obj:
+                    piece = getattr(chunk, "text", None)
+                    if isinstance(piece, str) and piece:
+                        yield piece
+            else:
+                oai_kwargs: dict[str, Any] = {"stream": True}
+                if max_tokens is not None:
+                    oai_kwargs["max_tokens"] = int(max_tokens)
+                stream_obj = client.chat.completions.create(
+                    model=model, messages=[{"role": "user", "content": prompt}], **oai_kwargs
+                )
+                for chunk in stream_obj:
+                    choices = getattr(chunk, "choices", None) or []
+                    if not choices:
+                        continue
+                    delta = getattr(choices[0], "delta", None)
+                    piece = getattr(delta, "content", None)
+                    if isinstance(piece, str) and piece:
+                        yield piece
+        except GeneratorExit:
+            return
+        except Exception:
+            raise RuntimeError(f"The {provider} LLM request failed.") from None
+        finally:
+            close_fn = getattr(stream_obj, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    generate.stream = generate_stream  # type: ignore[attr-defined]
     return generate
 
 
@@ -546,11 +656,95 @@ def synthesize(
     return {"request_id": request_id, "answer": answer, "evidence": evidence}
 
 
+def synthesize_stream(
+    request_id: str,
+    query: str,
+    context: list[dict[str, Any]],
+    module_results: Sequence[ModuleResult | dict[str, Any]],
+    llm_client: Any = None,
+    max_context_chunks: int | None = None,
+    *,
+    complexity: str | None = None,
+) -> tuple[list[dict[str, Any]], Iterator[str]]:
+    """Return ``(evidence, token_iterator)`` streaming real LLM tokens when available."""
+    if not request_id or not str(request_id).strip():
+        raise ValueError("request_id must be a non-empty string")
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query must be a non-empty string")
+
+    stream_fn = getattr(llm_client, "stream", None) if llm_client is not None else None
+    if callable(stream_fn):
+        normalised: list[dict[str, Any]] = [
+            r.to_dict() if isinstance(r, ModuleResult) else dict(r) for r in module_results
+        ]
+        evidence_map: dict[str, dict[str, Any]] = {}
+        for c in context:
+            cid = str(c.get("chunk_id") or c.get("node_id") or f"ctx_{len(evidence_map)}")
+            evidence_map.setdefault(cid, c)
+        for mr in normalised:
+            for ev in mr.get("evidence") or []:
+                if isinstance(ev, dict):
+                    cid = str(ev.get("chunk_id") or ev.get("node_id") or f"ev_{len(evidence_map)}")
+                    evidence_map.setdefault(cid, ev)
+        evidence = list(evidence_map.values())
+
+        from config import settings
+
+        tier_budget = get_tier_budget(complexity)
+        max_chars = (
+            min(settings.llm_max_prompt_chars, tier_budget.max_prompt_chars)
+            if tier_budget is not None
+            else settings.llm_max_prompt_chars
+        )
+        prompt = build_prompt(
+            query,
+            context,
+            normalised,
+            max_chars=max_chars,
+            max_context_chunks=max_context_chunks,
+            complexity=complexity,
+        )
+
+        def _token_iter() -> Iterator[str]:
+            if tier_budget is not None and _supports_max_tokens(stream_fn):
+                upstream = stream_fn(prompt, max_tokens=tier_budget.max_tokens)
+            else:
+                upstream = stream_fn(prompt)
+            try:
+                yield from upstream
+            finally:
+                close_fn = getattr(upstream, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+        return evidence, _token_iter()
+
+    final = synthesize(
+        request_id,
+        query,
+        context,
+        module_results,
+        llm_client=llm_client,
+        max_context_chunks=max_context_chunks,
+        complexity=complexity,
+    )
+    answer = str(final.get("answer") or "")
+
+    def _single_iter() -> Iterator[str]:
+        if answer:
+            yield answer
+
+    return list(final.get("evidence") or []), _single_iter()
+
+
 __all__ = [
     "TierPromptBudget",
     "build_prompt",
+    "close_http_client",
     "count_tokens",
     "create_llm_client",
+    "get_http_client",
     "get_tier_budget",
     "synthesize",
+    "synthesize_stream",
 ]
