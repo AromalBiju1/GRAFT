@@ -258,8 +258,6 @@ async def chat(req: ChatReq, request: Request):
                 deadline = time.monotonic() + CHAT_FILE_WAIT_TIMEOUT_SECONDS
                 rec = await asyncio.to_thread(_get_record, fid)
                 while rec and rec.get("status") in ("uploaded", "parsing"):
-                    if await request.is_disconnected():
-                        return
                     if time.monotonic() >= deadline:
                         yield _sse("error", {"message": "Timed out waiting for document indexing"})
                         return
@@ -307,16 +305,13 @@ async def chat(req: ChatReq, request: Request):
             )
 
             while True:
-                if await request.is_disconnected():
-                    break
                 token = await asyncio.to_thread(_next_token, active_iter)
                 if token is _STREAM_EOF:
                     break
                 if isinstance(token, str) and token:
                     yield _sse("token", {"t": token, "text": token})
 
-            if not await request.is_disconnected():
-                yield _sse("done", {})
+            yield _sse("done", {})
         except HTTPException as exc:
             yield _sse("error", {"message": str(exc.detail)})
         except Exception:

@@ -222,6 +222,7 @@ def test_chat_streams_real_tokens_preserving_whitespace(
     resp = client.post("/api/chat", json={"prompt": "What is GRAFT?", "file_ids": []})
     assert resp.status_code == 200
     events = parse_sse_events(resp.text)
+    assert "error" not in [e[0] for e in events], f"Unexpected error SSE: {events!r}"
     tokens = [e[1]["text"] for e in events if e[0] == "token"]
-    assert tokens == ["Line 1\n", "  - bullet", "  two"]
+    assert tokens == ["Line 1\n", "  - bullet", "  two"], f"events={events!r}"
     assert "".join(tokens) == "Line 1\n  - bullet  two"
