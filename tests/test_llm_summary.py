@@ -50,7 +50,7 @@ class SummaryLLMClientTests(unittest.TestCase):
             model="test-model",
             api_key="secret",
         )
-        with patch("indexing.llm_summary.get_http_client", return_value=fake_pool) as pool_spy:
+        with patch("generation.get_http_client", return_value=fake_pool) as pool_spy:
             out = client.summarize("Summarize this cluster.")
         self.assertEqual(out, "Pooled summary")
         pool_spy.assert_called_once()

@@ -85,39 +85,42 @@ def chunk_text(
     if not ends:
         return []
     span_tokens = _build_span_counter(text)
+    tok_cache: dict[tuple[int, int], int] = {}
+
+    def exact_tokens(st: int, en: int) -> int:
+        key = (st, en)
+        cached = tok_cache.get(key)
+        if cached is None:
+            cached = count_tokens(text[st:en].strip())
+            tok_cache[key] = cached
+        return cached
+
+    def exact_fits(st: int, en: int) -> bool:
+        est = span_tokens(st, en)
+        if est <= chunk_size - 4:
+            return True
+        if est >= chunk_size + 4:
+            return False
+        return exact_tokens(st, en) <= chunk_size
+
     chunks: list[dict] = []
     start = 0
     next_unit = 0
     while next_unit < len(ends):
         fitting: list[int] = []
         for unit in range(next_unit, len(ends)):
-            if span_tokens(start, ends[unit]) > chunk_size:
+            if not exact_fits(start, ends[unit]):
                 break
             fitting.append(unit)
         if fitting:
             preferred = [unit for unit in fitting if ends[unit] in paragraph_ends]
             last = preferred[-1] if preferred else fitting[-1]
-            end = ends[last]
-            value = text[start:end].strip()
-            tok_count = count_tokens(value)
-            # Reconcile rare 1-token BPE leading-whitespace splits without shrinking below 1 unit.
-            while len(fitting) > 1 and tok_count > chunk_size:
-                fitting = [u for u in fitting if u < last]
-                if not fitting:
-                    break
-                preferred = [unit for unit in fitting if ends[unit] in paragraph_ends]
-                last = preferred[-1] if preferred else fitting[-1]
-                end = ends[last]
-                value = text[start:end].strip()
-                tok_count = count_tokens(value)
         else:
             # Drop overlap before emitting an oversized sentence intact.
             start = ends[next_unit - 1] if next_unit else 0
             last = next_unit
-            end = ends[last]
-            value = text[start:end].strip()
-            tok_count = count_tokens(value)
-
+        end = ends[last]
+        value = text[start:end].strip()
         index = len(chunks)
         chunks.append(
             {
@@ -125,7 +128,7 @@ def chunk_text(
                 "document_id": document_id,
                 "text": value,
                 "chunk_index": index,
-                "token_count": tok_count,
+                "token_count": exact_tokens(start, end),
             }
         )
         next_unit = last + 1
@@ -139,15 +142,21 @@ def chunk_text(
                 boundary = ends[unit]
                 if boundary <= start:
                     break
-                suffix_size = span_tokens(boundary, end)
-                if span_tokens(boundary, ends[next_unit]) <= chunk_size:
+                approx_suf = span_tokens(boundary, end)
+                if exact_fits(boundary, ends[next_unit]):
                     candidates.append(boundary)
-                if suffix_size >= overlap:
+                if approx_suf >= overlap + 4 or (
+                    approx_suf >= overlap - 4 and exact_tokens(boundary, end) >= overlap
+                ):
                     break
-        start = min(
-            candidates,
-            key=lambda pos: abs(span_tokens(pos, end) - overlap),
-        )
+        if len(candidates) == 1:
+            start = candidates[0]
+        else:
+            best_est = min(abs(span_tokens(pos, end) - overlap) for pos in candidates)
+            near = [
+                pos for pos in candidates if abs(span_tokens(pos, end) - overlap) <= best_est + 4
+            ]
+            start = min(near, key=lambda pos: abs(exact_tokens(pos, end) - overlap))
     return chunks
 
 

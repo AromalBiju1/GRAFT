@@ -19,7 +19,6 @@ from typing import Any
 
 import httpx
 
-from generation import get_http_client
 from indexing.config import DEFAULT_MAX_SUMMARY_TOKENS, SUMMARY_PROMPT_VERSION
 
 TRANSIENT_STATUS_CODES = frozenset({429})
@@ -153,7 +152,12 @@ class SummaryLLMClient:
         )
 
     def _client(self) -> Any:
-        return self._http_client if self._http_client is not None else get_http_client()
+        if self._http_client is not None:
+            return self._http_client
+        # Imported lazily to break generation -> retrieval -> vector_store -> indexing cycle.
+        from generation import get_http_client
+
+        return get_http_client()
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}

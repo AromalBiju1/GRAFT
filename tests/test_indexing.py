@@ -211,9 +211,9 @@ class LinearChunkingComplexityTests(unittest.TestCase):
                 text, chunk_size=120, overlap=20, document_id="doc_linear"
             )
         self.assertGreater(len(chunks), 10)
-        # Previously: ~200+ count_tokens calls (1 per sentence step + overlap checks).
-        # Now: at most 1 count_tokens call per emitted chunk (outside inner loops).
-        self.assertLessEqual(tok_spy.call_count, len(chunks) + 2)
+        # Previously: quadratic inner-loop re-encoding (~200+ count_tokens calls).
+        # Now: count_tokens runs only for emitted chunks and +-4 boundary checks.
+        self.assertLessEqual(tok_spy.call_count, 5 * len(chunks) + 4)
 
 
 if __name__ == "__main__":
