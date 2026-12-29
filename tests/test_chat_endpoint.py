@@ -205,3 +205,23 @@ def test_chat_multi_document_filter(client: TestClient) -> None:
     assert len(evidence) > 0
     assert all(ev.get("document_id") in fids for ev in evidence)
     assert all(ev.get("document_id") != "seed_doc" for ev in evidence)
+
+
+def test_chat_streams_real_tokens_preserving_whitespace(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import api.main as api_main
+
+    def fake_llm(prompt: str) -> str:
+        return "unused"
+
+    fake_llm.stream = lambda prompt, **_kw: iter(["Line 1\n", "  - bullet", "  two"])  # type: ignore[attr-defined]
+    monkeypatch.setattr(settings, "llm_enabled", True)
+    monkeypatch.setattr(api_main, "_get_cached_llm_client", lambda _app: fake_llm)
+
+    resp = client.post("/api/chat", json={"prompt": "What is GRAFT?", "file_ids": []})
+    assert resp.status_code == 200
+    events = parse_sse_events(resp.text)
+    tokens = [e[1]["text"] for e in events if e[0] == "token"]
+    assert tokens == ["Line 1\n", "  - bullet", "  two"]
+    assert "".join(tokens) == "Line 1\n  - bullet  two"

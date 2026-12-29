@@ -9,10 +9,11 @@ import re
 import tempfile
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -208,29 +209,57 @@ def _sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
+def _doc_filters(doc_ids: list[str]) -> dict[str, Any] | None:
+    if len(doc_ids) == 1:
+        return {"document_id": doc_ids[0]}
+    if len(doc_ids) > 1:
+        return {"document_id": {"$in": doc_ids}}
+    return None
+
+
 def run_query(prompt: str, doc_ids: list[str]) -> dict[str, Any]:
     from api.query_runner import execute_query
 
-    filters: dict[str, Any] | None = None
-    if len(doc_ids) == 1:
-        filters = {"document_id": doc_ids[0]}
-    elif len(doc_ids) > 1:
-        filters = {"document_id": {"$in": doc_ids}}
+    return execute_query(prompt, filters=_doc_filters(doc_ids))
 
-    return execute_query(prompt, filters=filters)
+
+def run_query_stream(
+    prompt: str, doc_ids: list[str], *, llm_client: Any = None
+) -> tuple[dict[str, Any], Iterator[str]]:
+    from api.query_runner import _UNSET, execute_query_stream
+
+    return execute_query_stream(
+        prompt,
+        filters=_doc_filters(doc_ids),
+        llm_client=_UNSET if llm_client is None else llm_client,
+    )
+
+
+_STREAM_EOF = object()
+
+
+def _next_token(it: Iterator[str]) -> str | object:
+    return next(it, _STREAM_EOF)
 
 
 @router.post("/chat")
-async def chat(req: ChatReq):
+async def chat(req: ChatReq, request: Request):
     if not req.prompt or not req.prompt.strip():
         raise HTTPException(status_code=422, detail="prompt must not be empty")
 
+    from api.main import _get_cached_llm_client
+
+    llm_client = _get_cached_llm_client(request.app)
+
     async def events():
+        token_iter: Iterator[str] | None = None
         try:
             for fid in req.file_ids:
                 deadline = time.monotonic() + CHAT_FILE_WAIT_TIMEOUT_SECONDS
                 rec = await asyncio.to_thread(_get_record, fid)
                 while rec and rec.get("status") in ("uploaded", "parsing"):
+                    if await request.is_disconnected():
+                        return
                     if time.monotonic() >= deadline:
                         yield _sse("error", {"message": "Timed out waiting for document indexing"})
                         return
@@ -243,8 +272,16 @@ async def chat(req: ChatReq):
                     yield _sse("error", {"message": f"Could not process document: {reason}"})
                     return
 
-            result = await asyncio.to_thread(run_query, req.prompt, req.file_ids)
-            evidence = result.get("evidence") or []
+            from api.query_runner import execute_query_stream
+
+            meta, active_iter = await asyncio.to_thread(
+                execute_query_stream,
+                req.prompt,
+                filters=_doc_filters(req.file_ids),
+                llm_client=llm_client,
+            )
+            token_iter = active_iter
+            evidence = meta.get("evidence") or []
             evidence_doc_ids = [
                 str(ev.get("document_id") or ev.get("source"))
                 for ev in evidence
@@ -262,24 +299,33 @@ async def chat(req: ChatReq):
             yield _sse(
                 "meta",
                 {
-                    "routing": result.get("routing"),
+                    "routing": meta.get("routing"),
                     "evidence": evidence,
-                    "module_results": result.get("module_results") or [],
-                    "latency_ms": result.get("latency_ms"),
+                    "module_results": meta.get("module_results") or [],
+                    "latency_ms": meta.get("latency_ms"),
                 },
             )
-            words = result["answer"].split(" ")
-            for i, word in enumerate(words):
-                sep = " " if i < len(words) - 1 else ""
-                token_str = word + sep
-                yield _sse("token", {"t": token_str, "text": token_str})
-                await asyncio.sleep(0)
-            yield _sse("done", {})
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                token = await asyncio.to_thread(_next_token, active_iter)
+                if token is _STREAM_EOF:
+                    break
+                if isinstance(token, str) and token:
+                    yield _sse("token", {"t": token, "text": token})
+
+            if not await request.is_disconnected():
+                yield _sse("done", {})
         except HTTPException as exc:
             yield _sse("error", {"message": str(exc.detail)})
         except Exception:
             logger.exception("Chat stream failed")
             yield _sse("error", {"message": "Something went wrong while processing the chat"})
+        finally:
+            close_fn = getattr(token_iter, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     return StreamingResponse(
         events(),

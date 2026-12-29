@@ -85,6 +85,51 @@ class TestHealth:
         assert payload["embedding_provider"] in ("stub", "sentence-transformers")
         assert payload["embedding_dim"] > 0
 
+    def test_health_never_instantiates_llm_sdk_clients(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "llm_enabled", True)
+        monkeypatch.setattr(settings, "llm_provider", "openai")
+        monkeypatch.setattr(settings, "openai_api_key", "test-key")
+        factory = Mock(side_effect=AssertionError("health must not instantiate LLM clients"))
+        monkeypatch.setattr(generation, "create_llm_client", factory)
+
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        assert resp.json()["llm_enabled"] is True
+        factory.assert_not_called()
+
+    def test_failed_llm_init_attempted_once_and_cached_with_backoff(
+        self, indexed: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "llm_enabled", True)
+        monkeypatch.setattr(settings, "llm_provider", "openai")
+        monkeypatch.setattr(settings, "openai_api_key", "test-key")
+        api_main.app.state.llm_initialized = False
+        factory = Mock(side_effect=RuntimeError("provider down"))
+        monkeypatch.setattr(generation, "create_llm_client", factory)
+
+        r1 = indexed.post("/query", json={"query": "What is GRAFT?"})
+        r2 = indexed.post("/query", json={"query": "What is GRAFT?"})
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        # Failed init is attempted once and cached across requests during backoff.
+        assert factory.call_count == 1
+
+    def test_warmup_embeds_only_once(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings, "embedding_provider", "stub")
+        monkeypatch.setattr(settings, "chroma_path", tmp_path / "chroma")
+        calls: list[str] = []
+
+        def spy_embed(text: str) -> list[float]:
+            calls.append(text)
+            return [0.1] * 16
+
+        monkeypatch.setattr(api_main, "embed_text", spy_embed)
+        api_main._warmup()
+        ChromaVectorStore.reset_shared_cache()
+        assert calls == ["warmup"]
+
 
 class TestQueryContract:
     def test_response_has_the_documented_fields(self, indexed: TestClient) -> None:

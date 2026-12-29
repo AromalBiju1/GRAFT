@@ -37,6 +37,41 @@ from version import __version__
 logger = logging.getLogger(__name__)
 
 
+_LLM_RETRY_BACKOFF_SECONDS = 30.0
+
+
+def _llm_config_key() -> tuple[Any, ...]:
+    return (
+        bool(getattr(settings, "llm_enabled", False)),
+        getattr(settings, "llm_provider", None),
+        getattr(settings, "gemini_model", None),
+        getattr(settings, "openai_model", None),
+        getattr(settings, "groq_model", None),
+        getattr(settings, "ollama_model", None),
+        getattr(settings, "llamacpp_model", None),
+    )
+
+
+def _is_llm_configured() -> bool:
+    """Lightweight config-only readiness check; never imports or initializes SDKs."""
+    if not getattr(settings, "llm_enabled", False):
+        return False
+    provider = str(getattr(settings, "llm_provider", "") or "").strip().lower()
+    if provider in {"llama.cpp", "llama-cpp", "llama_cpp"}:
+        provider = "llamacpp"
+    if provider == "gemini":
+        return bool(str(getattr(settings, "gemini_api_key", "") or "").strip())
+    if provider == "openai":
+        return bool(str(getattr(settings, "openai_api_key", "") or "").strip())
+    if provider == "groq":
+        return bool(str(getattr(settings, "groq_api_key", "") or "").strip())
+    if provider in {"ollama", "llamacpp"}:
+        base_url = str(getattr(settings, f"{provider}_base_url", "") or "").strip()
+        model = str(getattr(settings, f"{provider}_model", "") or "").strip()
+        return bool(base_url and model)
+    return False
+
+
 def _build_llm_client() -> Any | None:
     """Build an optional LLM client, falling back to None on any failure."""
     if not getattr(settings, "llm_enabled", False):
@@ -50,6 +85,38 @@ def _build_llm_client() -> Any | None:
             exc,
         )
         return None
+
+
+def _init_llm_state(target_app: FastAPI) -> Any | None:
+    """Build and cache the LLM client + readiness metadata on ``app.state``."""
+    client = _build_llm_client()
+    target_app.state.llm_client = client
+    target_app.state.llm_initialized = True
+    target_app.state.llm_ready = client is not None
+    target_app.state.llm_provider = (
+        (getattr(settings, "llm_provider", None) or None) if client is not None else None
+    )
+    target_app.state.llm_config_key = _llm_config_key()
+    target_app.state.llm_last_attempt_at = time.monotonic()
+    return client
+
+
+def _get_cached_llm_client(target_app: FastAPI) -> Any | None:
+    """Return cached LLM client on ``app.state``, retrying failed init only after backoff."""
+    if not getattr(settings, "llm_enabled", False):
+        return None
+    cfg_key = _llm_config_key()
+    if (
+        getattr(target_app.state, "llm_initialized", False)
+        and getattr(target_app.state, "llm_config_key", None) == cfg_key
+    ):
+        cached = getattr(target_app.state, "llm_client", None)
+        if cached is not None:
+            return cached
+        last_try = float(getattr(target_app.state, "llm_last_attempt_at", 0.0))
+        if time.monotonic() - last_try < _LLM_RETRY_BACKOFF_SECONDS:
+            return None
+    return _init_llm_state(target_app)
 
 
 #: Upload-specific chunking. Smaller than the indexing default so freshly
@@ -72,11 +139,11 @@ def _warmup() -> None:
     """
     started = time.perf_counter()
     try:
-        _ = embed_text("warmup")
+        warmup_embedding = embed_text("warmup")
         store = ChromaVectorStore.shared(
             persist_path=settings.chroma_path, collection_name=collection_name()
         )
-        _ = store.query(embed_text("warmup"), 1, {"level": 0})
+        _ = store.query(warmup_embedding, 1, {"level": 0})
     except Exception as exc:  # pragma: no cover - startup must not hard-fail
         logger.warning("Warmup failed (%s: %s); serving anyway.", type(exc).__name__, exc)
     else:
@@ -89,14 +156,23 @@ def _warmup() -> None:
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(target_app: FastAPI) -> AsyncIterator[None]:
     configure_logging()
     ensure_upload_dir()
     init_db()
     mark_stale_uploads_failed()
     if settings.warmup_on_startup:
         _warmup()
+    _init_llm_state(target_app)
     yield
+    llm_client = getattr(target_app.state, "llm_client", None)
+    close_fn = getattr(llm_client, "close", None)
+    if callable(close_fn):
+        close_fn()
+    target_app.state.llm_client = None
+    target_app.state.llm_initialized = False
+    target_app.state.llm_ready = False
+    generation.close_http_client()
     # Release the cached Chroma handle so the process can exit cleanly and
     # tests do not leak one open client per temporary directory.
     ChromaVectorStore.reset_shared_cache()
@@ -180,9 +256,19 @@ def _to_evidence_items(evidence: list[dict[str, Any]]) -> list[EvidenceItem]:
 
 
 @app.get("/health", response_model=HealthResponse)
-def health() -> HealthResponse:
-    llm_client = _build_llm_client()
-    llm_in_use = llm_client is not None
+def health(request: Request) -> HealthResponse:
+    if not getattr(settings, "llm_enabled", False):
+        llm_in_use = False
+        llm_provider = None
+    elif (
+        getattr(request.app.state, "llm_initialized", False)
+        and getattr(request.app.state, "llm_config_key", None) == _llm_config_key()
+    ):
+        llm_in_use = bool(getattr(request.app.state, "llm_ready", False))
+        llm_provider = getattr(request.app.state, "llm_provider", None) if llm_in_use else None
+    else:
+        llm_in_use = _is_llm_configured()
+        llm_provider = (getattr(settings, "llm_provider", None) or None) if llm_in_use else None
     return HealthResponse(
         status="ok",
         version=__version__,
@@ -195,14 +281,14 @@ def health() -> HealthResponse:
         llm_active=llm_in_use,
         llm_available=llm_in_use,
         llm_used=llm_in_use,
-        llm_provider=(getattr(settings, "llm_provider", None) or None) if llm_in_use else None,
+        llm_provider=llm_provider,
         max_upload_mb=effective_max_upload_mb(),
     )
 
 
 @app.post("/query", response_model=QueryResponse)
-def query(req: QueryRequest) -> QueryResponse:
-    llm_client = _build_llm_client()
+def query(req: QueryRequest, request: Request) -> QueryResponse:
+    llm_client = _get_cached_llm_client(request.app)
     res = execute_query(
         query_text=req.query,
         request_id=req.request_id,

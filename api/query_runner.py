@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 from fastapi import HTTPException
@@ -13,7 +14,7 @@ import generation
 from config import settings
 from db.logger import init_db, log_query
 from embeddings import embed_text
-from generation import synthesize
+from generation import synthesize, synthesize_stream
 from modules.contradiction_detection import ContradictionDetectionModule
 from modules.fact_lookup import FactLookupModule
 from modules.multi_hop import MultiHopModule
@@ -22,6 +23,7 @@ from retrieval import retrieve
 from router import route
 
 logger = logging.getLogger(__name__)
+_UNSET = object()
 
 MODULE_REGISTRY: dict[str, Any] = {
     "fact_lookup": FactLookupModule(),
@@ -58,28 +60,42 @@ def to_evidence_dicts(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return items
 
 
-def execute_query(
+def _resolve_llm_client(llm_client: Any) -> Any | None:
+    """Resolve an optional LLM client once without retrying caller-supplied None."""
+    if llm_client is not _UNSET:
+        return llm_client
+    if not getattr(settings, "llm_enabled", False):
+        return None
+    try:
+        return generation.create_llm_client()
+    except Exception as exc:
+        logger.warning(
+            "LLM client creation failed (%s: %s); using fallback.",
+            type(exc).__name__,
+            exc,
+        )
+        return None
+
+
+def _prepare_query(
     query_text: str,
     request_id: str | None = None,
     retrieval_depth_override: int | None = None,
     filters: dict[str, Any] | None = None,
-    llm_client: Any | None = None,
-) -> dict[str, Any]:
-    """Execute the full GRAFT pipeline: route -> retrieve -> modules -> synthesize -> log."""
+) -> tuple[str, float, Any, list[dict[str, Any]], list[Any]]:
+    """Run routing, retrieval, and activated specialist modules."""
     if not query_text or not query_text.strip():
         raise HTTPException(status_code=422, detail="query must not be empty")
 
     req_id = request_id or f"req_{uuid.uuid4().hex[:10]}"
     t0 = time.perf_counter()
 
-    # 1. Route
     from generation import get_tier_budget
 
     decision = route(query_text, retrieval_depth_override=retrieval_depth_override)
     tier_budget = get_tier_budget(decision.complexity)
     n_results = tier_budget.n_results if tier_budget is not None else 5
 
-    # 2. Retrieve
     q_emb = _embed_query(query_text)
     try:
         retrieved = retrieve(
@@ -93,7 +109,6 @@ def execute_query(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"retrieval failed: {exc}") from exc
 
-    # 3. Specialist modules
     module_results = []
     for name in decision.activated_modules:
         mod = MODULE_REGISTRY.get(name)
@@ -106,19 +121,42 @@ def execute_query(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"module {name} failed: {exc}") from exc
 
-    # 4. Synthesize
+    return req_id, t0, decision, retrieved, module_results
+
+
+def _log_graft_query(req_id: str, query_text: str, decision: Any, latency_ms: float) -> None:
     try:
-        active_llm = llm_client
-        if active_llm is None and getattr(settings, "llm_enabled", False):
-            try:
-                active_llm = generation.create_llm_client()
-            except Exception as exc:
-                logger.warning(
-                    "LLM client creation failed (%s: %s); using fallback.",
-                    type(exc).__name__,
-                    exc,
-                )
-                active_llm = None
+        init_db()
+        log_query(
+            query_text=query_text,
+            system="graft",
+            latency_ms=latency_ms,
+            modules_fired=decision.activated_modules,
+            retrieval_depth=str(decision.retrieval_depth),
+        )
+    except Exception as exc:
+        logger.warning(
+            "Query logging failed for request %s: %s: %s", req_id, type(exc).__name__, exc
+        )
+
+
+def execute_query(
+    query_text: str,
+    request_id: str | None = None,
+    retrieval_depth_override: int | None = None,
+    filters: dict[str, Any] | None = None,
+    llm_client: Any = _UNSET,
+) -> dict[str, Any]:
+    """Execute the full GRAFT pipeline: route -> retrieve -> modules -> synthesize -> log."""
+    req_id, t0, decision, retrieved, module_results = _prepare_query(
+        query_text,
+        request_id=request_id,
+        retrieval_depth_override=retrieval_depth_override,
+        filters=filters,
+    )
+
+    try:
+        active_llm = _resolve_llm_client(llm_client)
         if active_llm is not None:
             final = synthesize(
                 req_id,
@@ -136,21 +174,7 @@ def execute_query(
         raise HTTPException(status_code=500, detail=f"generation failed: {exc}") from exc
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
-
-    # 5. Log
-    try:
-        init_db()
-        log_query(
-            query_text=query_text,
-            system="graft",
-            latency_ms=latency_ms,
-            modules_fired=decision.activated_modules,
-            retrieval_depth=str(decision.retrieval_depth),
-        )
-    except Exception as exc:
-        logger.warning(
-            "Query logging failed for request %s: %s: %s", req_id, type(exc).__name__, exc
-        )
+    _log_graft_query(req_id, query_text, decision, latency_ms)
 
     evidence_raw = final.get("evidence") or retrieved
     module_results_dicts = [
@@ -164,3 +188,49 @@ def execute_query(
         "module_results": module_results_dicts,
         "latency_ms": round(latency_ms, 2),
     }
+
+
+def execute_query_stream(
+    query_text: str,
+    request_id: str | None = None,
+    retrieval_depth_override: int | None = None,
+    filters: dict[str, Any] | None = None,
+    llm_client: Any = _UNSET,
+) -> tuple[dict[str, Any], Iterator[str]]:
+    """Run route -> retrieve -> modules and return ``(meta, token_iterator)``."""
+    req_id, t0, decision, retrieved, module_results = _prepare_query(
+        query_text,
+        request_id=request_id,
+        retrieval_depth_override=retrieval_depth_override,
+        filters=filters,
+    )
+
+    try:
+        active_llm = _resolve_llm_client(llm_client)
+        evidence_raw, token_iter = synthesize_stream(
+            req_id,
+            query_text,
+            retrieved,
+            module_results,
+            llm_client=active_llm,
+            complexity=decision.complexity if active_llm is not None else None,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"generation failed: {exc}") from exc
+
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    _log_graft_query(req_id, query_text, decision, latency_ms)
+
+    module_results_dicts = [
+        m.to_dict() if hasattr(m, "to_dict") else dict(m) for m in module_results
+    ]
+    meta = {
+        "request_id": req_id,
+        "evidence": to_evidence_dicts(evidence_raw or retrieved),
+        "routing": decision.to_dict(),
+        "module_results": module_results_dicts,
+        "latency_ms": round(latency_ms, 2),
+    }
+    return meta, token_iter

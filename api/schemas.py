@@ -45,10 +45,10 @@ class HealthResponse(BaseModel):
     embedding_dim: int = 0
     #: Whether an LLM client could be built and is in use for answer synthesis.
     llm_enabled: bool = False
-    llm_in_use: bool = False
-    llm_active: bool = False
-    llm_available: bool = False
-    llm_used: bool = False
+    llm_in_use: bool = Field(default=False, deprecated=True)
+    llm_active: bool = Field(default=False, deprecated=True)
+    llm_available: bool = Field(default=False, deprecated=True)
+    llm_used: bool = Field(default=False, deprecated=True)
     llm_provider: str | None = None
     max_upload_mb: int = 100
 
