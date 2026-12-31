@@ -77,22 +77,67 @@ _SHARED_LOCK = threading.Lock()
 _STORE_VERSIONS: dict[tuple[str, str], int] = {}
 #: Immutable level-partitioned dense snapshots keyed like ``_SHARED_STORES``.
 _DENSE_CACHES: dict[tuple[str, str], _DenseSnapshot] = {}
+#: Per-version mutated document_ids so HybridIndex updates incrementally.
+_DIRTY_DOC_LOG: dict[tuple[str, str], list[tuple[int, frozenset[str]]]] = {}
+#: Latest version that requires a full rebuild (e.g. reset_shared_cache).
+_FULL_RESET_VERSIONS: dict[tuple[str, str], int] = {}
+_MAX_DIRTY_LOG_ENTRIES = 256
 
 
 def _store_key(persist_path: str | Path, collection_name: str) -> tuple[str, str]:
     return (str(Path(persist_path).resolve()), str(collection_name))
 
 
-def _bump_store_version(persist_path: Path, collection_name: str) -> None:
+def _bump_store_version(
+    persist_path: Path,
+    collection_name: str,
+    *,
+    document_ids: Sequence[str] | set[str] | None = None,
+) -> None:
     key = _store_key(persist_path, collection_name)
     with _SHARED_LOCK:
-        _STORE_VERSIONS[key] = _STORE_VERSIONS.get(key, 0) + 1
+        new_ver = _STORE_VERSIONS.get(key, 0) + 1
+        _STORE_VERSIONS[key] = new_ver
         _DENSE_CACHES.pop(key, None)
+        if document_ids is None:
+            _DIRTY_DOC_LOG.pop(key, None)
+            _FULL_RESET_VERSIONS[key] = new_ver
+            return
+        dirty = frozenset(did for did in document_ids if did)
+        log = _DIRTY_DOC_LOG.setdefault(key, [])
+        log.append((new_ver, dirty))
+        if len(log) > _MAX_DIRTY_LOG_ENTRIES:
+            del log[:-_MAX_DIRTY_LOG_ENTRIES]
 
 
 def store_version(persist_path: str | Path, collection_name: str) -> int:
     """Return the current write version for ``(persist_path, collection_name)``."""
     key = _store_key(persist_path, collection_name)
+    with _SHARED_LOCK:
+        return _STORE_VERSIONS.get(key, 0)
+
+
+def dirty_documents_since(
+    persist_path: str | Path,
+    collection_name: str,
+    since_version: int,
+) -> set[str] | None:
+    """Return ``document_id``s mutated after *since_version*, or ``None`` for full rebuild."""
+    key = _store_key(persist_path, collection_name)
+    with _SHARED_LOCK:
+        current = _STORE_VERSIONS.get(key, 0)
+        if current == since_version:
+            return set()
+        if since_version < _FULL_RESET_VERSIONS.get(key, 0):
+            return None
+        log = _DIRTY_DOC_LOG.get(key)
+        if not log or log[0][0] > since_version + 1:
+            return None
+        dirty: set[str] = set()
+        for ver, docs in log:
+            if ver > since_version:
+                dirty.update(docs)
+        return dirty
     with _SHARED_LOCK:
         return _STORE_VERSIONS.get(key, 0)
 
@@ -426,7 +471,11 @@ class ChromaVectorStore:
                 metadatas=[record_metadata],
             )
         )
-        _bump_store_version(self.persist_path, self.collection_name)
+        _bump_store_version(
+            self.persist_path,
+            self.collection_name,
+            document_ids=(str(record_metadata["document_id"]),),
+        )
 
     def insert_many(self, records: Sequence[Mapping[str, Any]]) -> None:
         """Insert or replace many records in a single Chroma round trip.
@@ -461,7 +510,11 @@ class ChromaVectorStore:
                 metadatas=[p[3] for p in prepared],
             )
         )
-        _bump_store_version(self.persist_path, self.collection_name)
+        _bump_store_version(
+            self.persist_path,
+            self.collection_name,
+            document_ids={str(p[3]["document_id"]) for p in prepared},
+        )
 
     def _prepare_record(
         self,
@@ -778,6 +831,29 @@ class ChromaVectorStore:
         )
         return dict(self._run_chroma(lambda col: col.get(include=include)))
 
+    def get_records_for_documents(
+        self,
+        document_ids: Sequence[str] | set[str],
+        *,
+        include_embeddings: bool = True,
+    ) -> dict[str, Any]:
+        """Fetch stored records only for *document_ids* through the serialized wrapper."""
+        doc_list = sorted({str(did) for did in document_ids if did})
+        if not doc_list:
+            return {"ids": [], "documents": [], "metadatas": [], "embeddings": []}
+        include: Include = (
+            ["documents", "metadatas", "embeddings"]
+            if include_embeddings
+            else ["documents", "metadatas"]
+        )
+        where_clause: Where = cast(
+            "Where",
+            {"document_id": doc_list[0]}
+            if len(doc_list) == 1
+            else {"document_id": {"$in": doc_list}},
+        )
+        return dict(self._run_chroma(lambda col: col.get(where=where_clause, include=include)))
+
     def list_document_ids(self) -> set[str]:
         """Return distinct ``document_id`` values currently stored in the collection."""
         snapshot = self._get_dense_snapshot()
@@ -797,7 +873,6 @@ class ChromaVectorStore:
             if self._closed:
                 return
             self._closed = True
-            _bump_store_version(self.persist_path, self.collection_name)
             with suppress(AttributeError):
                 del self._collection
             try:
@@ -844,8 +919,11 @@ class ChromaVectorStore:
             stores = list(_SHARED_STORES.values())
             _SHARED_STORES.clear()
             _DENSE_CACHES.clear()
+            _DIRTY_DOC_LOG.clear()
             for key in list(_STORE_VERSIONS):
-                _STORE_VERSIONS[key] += 1
+                new_ver = _STORE_VERSIONS[key] + 1
+                _STORE_VERSIONS[key] = new_ver
+                _FULL_RESET_VERSIONS[key] = new_ver
         for store in stores:
             # Teardown is best effort: a store that fails to close must not
             # prevent the others from being released.

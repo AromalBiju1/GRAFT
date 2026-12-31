@@ -7,18 +7,24 @@ filters or spec-ref targets narrow the search space to specific documents.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import threading
 import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeGuard
 
 import numpy as np
 
-from indexing.vector_store.chroma_store import ChromaVectorStore, store_version
+from indexing.vector_store.chroma_store import (
+    ChromaVectorStore,
+    dirty_documents_since,
+    store_version,
+)
 
 _EMPTY_INT32 = np.empty(0, dtype=np.int32)
 _EMPTY_FLOAT32 = np.empty(0, dtype=np.float32)
@@ -33,6 +39,17 @@ _HYBRID_INDEX_CACHE: dict[
     tuple[str, str],
     tuple[int, float, tuple[int, int] | None, HybridIndex],
 ] = {}
+_CACHE_EPOCH = 0
+
+
+@dataclass
+class _InFlightBuild:
+    done: threading.Event = field(default_factory=threading.Event)
+    result: HybridIndex | None = None
+    error: BaseException | None = None
+
+
+_INFLIGHT_BUILDS: dict[tuple[str, str], _InFlightBuild] = {}
 
 
 def normalize_query_vec(query_embedding: Sequence[float] | np.ndarray) -> np.ndarray:
@@ -122,25 +139,60 @@ def _tokenize(text: str) -> list[str]:
     return [tok.lower() for tok in _TOKEN_RE.findall(text)]
 
 
-def _build_bm25_postings(
-    texts: Sequence[str],
+def compute_leaf_content_hash(chunk_id: str, text: str) -> str:
+    """Return a stable SHA-256 digest of ``(chunk_id, sha256(text))``."""
+    text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{chunk_id}\0{text_hash}".encode()).hexdigest()
+
+
+def compute_corpus_digest(
+    leaf_ids: Sequence[str],
+    leaf_content_hashes: Sequence[str],
+) -> str:
+    """Hash every leaf's ``(chunk_id, sha256(text))`` so middle edits never collide."""
+    hasher = hashlib.sha256()
+    for cid, chash in zip(leaf_ids, leaf_content_hashes, strict=True):
+        hasher.update(cid.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(chash.encode("ascii"))
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
+def _split_subwindow_texts(
+    text: str,
+    *,
+    window_words: int = 40,
+    stride_words: int = 20,
+) -> list[str]:
+    words = text.split()
+    if len(words) <= window_words:
+        return [text] if words else []
+    windows: list[str] = []
+    for start in range(0, len(words), stride_words):
+        chunk = " ".join(words[start : start + window_words])
+        windows.append(chunk)
+        if start + window_words >= len(words):
+            break
+    return windows
+
+
+def _build_bm25_postings_from_counts(
+    token_counts: Sequence[Counter[str]],
+    lengths: np.ndarray,
     *,
     k1: float = 1.5,
     b: float = 0.75,
 ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """Build sorted ``term -> (doc_ids[int32], weights[float32])`` BM25 postings."""
-    n_docs = len(texts)
+    """Build sorted ``term -> (doc_ids[int32], weights[float32])`` from cached counters."""
+    n_docs = len(token_counts)
     if n_docs == 0:
         return {}
 
     doc_freqs: dict[str, list[tuple[int, int]]] = {}
-    lengths = np.empty(n_docs, dtype=np.float32)
-    for doc_idx, text in enumerate(texts):
-        tokens = _tokenize(text)
-        lengths[doc_idx] = float(len(tokens))
-        if not tokens:
+    for doc_idx, counts in enumerate(token_counts):
+        if not counts:
             continue
-        counts = Counter(tokens)
         for term, tf in counts.items():
             doc_freqs.setdefault(term, []).append((doc_idx, tf))
 
@@ -165,6 +217,19 @@ def _build_bm25_postings(
     return postings
 
 
+def _tokenize_leaf_batch(
+    texts: Sequence[str],
+) -> tuple[tuple[Counter[str], ...], np.ndarray]:
+    counts: list[Counter[str]] = []
+    lengths = np.empty(len(texts), dtype=np.float32)
+    for idx, text in enumerate(texts):
+        tokens = _tokenize(text)
+        lengths[idx] = float(len(tokens))
+        counts.append(Counter(tokens))
+    lengths.flags.writeable = False
+    return tuple(counts), lengths
+
+
 class HybridIndex:
     """Versioned in-memory leaf/summary/sub-window dense & sparse index."""
 
@@ -181,6 +246,10 @@ class HybridIndex:
         summary_embs: np.ndarray | None = None,
         sub_embs: np.ndarray | None = None,
         sub_to_leaf: Sequence[int] | np.ndarray | None = None,
+        leaf_content_hashes: Sequence[str] | None = None,
+        leaf_token_counts: Sequence[Counter[str]] | None = None,
+        leaf_lengths: np.ndarray | None = None,
+        subwindow_embedder: Callable[[Sequence[str]], Sequence[Sequence[float]]] | None = None,
     ) -> None:
         self.leaf_ids: tuple[str, ...] = tuple(str(cid) for cid in leaf_ids)
         self.leaf_texts: tuple[str, ...] = tuple(str(t) for t in leaf_texts)
@@ -195,6 +264,18 @@ class HybridIndex:
         self.summary_embs: np.ndarray = (
             _normalize_matrix(summary_embs) if summary_embs is not None else _EMPTY_EMBS
         )
+
+        if leaf_content_hashes is not None:
+            self.leaf_content_hashes: tuple[str, ...] = tuple(leaf_content_hashes)
+        else:
+            self.leaf_content_hashes = tuple(
+                compute_leaf_content_hash(cid, text)
+                for cid, text in zip(self.leaf_ids, self.leaf_texts, strict=True)
+            )
+        self.content_digest: str = compute_corpus_digest(self.leaf_ids, self.leaf_content_hashes)
+
+        if sub_embs is None and subwindow_embedder is not None and self.leaf_texts:
+            sub_embs, sub_to_leaf = self._embed_subwindows(self.leaf_texts, subwindow_embedder)
 
         self.sub_embs: np.ndarray = (
             _normalize_matrix(sub_embs) if sub_embs is not None else _EMPTY_EMBS
@@ -252,48 +333,165 @@ class HybridIndex:
             np.asarray(leaf_to_subs.get(i, ()), dtype=np.int32) for i in range(len(self.leaf_ids))
         ]
 
-        self.postings: dict[str, tuple[np.ndarray, np.ndarray]] = _build_bm25_postings(
-            self.leaf_texts
+        if leaf_token_counts is not None and leaf_lengths is not None:
+            self._leaf_token_counts: tuple[Counter[str], ...] = tuple(leaf_token_counts)
+            self._leaf_lengths: np.ndarray = np.asarray(leaf_lengths, dtype=np.float32)
+        else:
+            self._leaf_token_counts, self._leaf_lengths = _tokenize_leaf_batch(self.leaf_texts)
+
+        self.postings: dict[str, tuple[np.ndarray, np.ndarray]] = _build_bm25_postings_from_counts(
+            self._leaf_token_counts, self._leaf_lengths
         )
 
+    @staticmethod
+    def _embed_subwindows(
+        texts: Sequence[str],
+        embedder: Callable[[Sequence[str]], Sequence[Sequence[float]]],
+        *,
+        leaf_index_offset: int = 0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        win_texts: list[str] = []
+        win_owners: list[int] = []
+        for local_idx, text in enumerate(texts):
+            windows = _split_subwindow_texts(text)
+            for w in windows:
+                win_texts.append(w)
+                win_owners.append(leaf_index_offset + local_idx)
+        if not win_texts:
+            return _EMPTY_EMBS, _EMPTY_INT32
+        vecs = np.asarray(embedder(win_texts), dtype=np.float32)
+        return _normalize_matrix(vecs), np.asarray(win_owners, dtype=np.int32)
+
+    def subwindow_cache_key(self, collection_name: str) -> str:
+        """Content-addressed cache key covering every leaf's ``(chunk_id, sha256(text))``."""
+        return f"{collection_name}:{self.dim}:{len(self.leaf_ids)}:{self.content_digest}"
+
+    def save_subwindow_npz(self, cache_path: Path | str, collection_name: str) -> None:
+        """Persist sub-window embeddings alongside the full-corpus content digest."""
+        path = Path(cache_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            path,
+            fingerprint=np.asarray(self.subwindow_cache_key(collection_name)),
+            sub_embs=self.sub_embs,
+            sub_to_leaf=self.sub_to_leaf,
+        )
+
+    def with_loaded_subwindow_npz(
+        self,
+        cache_path: Path | str,
+        collection_name: str,
+        *,
+        subwindow_embedder: Callable[[Sequence[str]], Sequence[Sequence[float]]] | None = None,
+    ) -> HybridIndex:
+        """Load sub-windows from *cache_path* only if the full content digest matches."""
+        path = Path(cache_path)
+        expected = self.subwindow_cache_key(collection_name)
+        if path.exists():
+            with np.load(path, allow_pickle=False) as data:
+                stored_fp = str(data["fingerprint"].item()) if "fingerprint" in data else ""
+                if stored_fp == expected:
+                    return HybridIndex(
+                        leaf_ids=self.leaf_ids,
+                        leaf_texts=self.leaf_texts,
+                        leaf_metadatas=self.leaf_metadatas,
+                        leaf_embs=self.leaf_embs,
+                        summary_ids=self.summary_ids,
+                        summary_texts=self.summary_texts,
+                        summary_metadatas=self.summary_metadatas,
+                        summary_embs=self.summary_embs,
+                        sub_embs=np.asarray(data["sub_embs"], dtype=np.float32),
+                        sub_to_leaf=np.asarray(data["sub_to_leaf"], dtype=np.int32),
+                        leaf_content_hashes=self.leaf_content_hashes,
+                        leaf_token_counts=self._leaf_token_counts,
+                        leaf_lengths=self._leaf_lengths,
+                    )
+        if subwindow_embedder is None:
+            return self
+        sub_embs, sub_to_leaf = self._embed_subwindows(self.leaf_texts, subwindow_embedder)
+        rebuilt = HybridIndex(
+            leaf_ids=self.leaf_ids,
+            leaf_texts=self.leaf_texts,
+            leaf_metadatas=self.leaf_metadatas,
+            leaf_embs=self.leaf_embs,
+            summary_ids=self.summary_ids,
+            summary_texts=self.summary_texts,
+            summary_metadatas=self.summary_metadatas,
+            summary_embs=self.summary_embs,
+            sub_embs=sub_embs,
+            sub_to_leaf=sub_to_leaf,
+            leaf_content_hashes=self.leaf_content_hashes,
+            leaf_token_counts=self._leaf_token_counts,
+            leaf_lengths=self._leaf_lengths,
+        )
+        rebuilt.save_subwindow_npz(path, collection_name)
+        return rebuilt
+
     @classmethod
-    def from_store(cls, store: ChromaVectorStore) -> HybridIndex:
+    def from_store(
+        cls,
+        store: ChromaVectorStore,
+        *,
+        subwindow_embedder: Callable[[Sequence[str]], Sequence[Sequence[float]]] | None = None,
+        subwindow_cache_path: Path | str | None = None,
+    ) -> HybridIndex:
         """Build a HybridIndex from a ChromaVectorStore's snapshot or collection."""
         snapshot = store._get_dense_snapshot()
         if snapshot is not None and not snapshot.oversized:
-            ids: Sequence[str] = snapshot.ids
-            docs: Sequence[str] = snapshot.docs
-            metas: Sequence[Mapping[str, Any]] = snapshot.metadatas
-            embs: np.ndarray = snapshot.embs
-            return cls._partition_records(ids, docs, metas, embs)
+            index = cls._partition_records(
+                snapshot.ids,
+                snapshot.docs,
+                snapshot.metadatas,
+                snapshot.embs,
+                subwindow_embedder=subwindow_embedder if subwindow_cache_path is None else None,
+            )
+        else:
+            raw = store.get_all_records(include_embeddings=True)
+            raw_ids = raw.get("ids") or []
+            raw_docs = raw.get("documents") or []
+            raw_metas = raw.get("metadatas") or []
+            raw_embs = raw.get("embeddings")
+            if not raw_ids or raw_embs is None:
+                return cls(leaf_ids=(), leaf_texts=(), leaf_metadatas=(), leaf_embs=_EMPTY_EMBS)
+            docs_norm = [
+                raw_docs[i] if i < len(raw_docs) and raw_docs[i] is not None else ""
+                for i in range(len(raw_ids))
+            ]
+            metas_norm: list[Mapping[str, Any]] = [
+                raw_metas[i] if i < len(raw_metas) and raw_metas[i] is not None else {}
+                for i in range(len(raw_ids))
+            ]
+            index = cls._partition_records(
+                raw_ids,
+                docs_norm,
+                metas_norm,
+                np.asarray(raw_embs, dtype=np.float32),
+                subwindow_embedder=subwindow_embedder if subwindow_cache_path is None else None,
+            )
+        if subwindow_cache_path is not None:
+            return index.with_loaded_subwindow_npz(
+                subwindow_cache_path,
+                store.collection_name,
+                subwindow_embedder=subwindow_embedder,
+            )
+        return index
 
-        raw = store.get_all_records(include_embeddings=True)
-        raw_ids = raw.get("ids") or []
-        raw_docs = raw.get("documents") or []
-        raw_metas = raw.get("metadatas") or []
-        raw_embs = raw.get("embeddings")
-        if not raw_ids or raw_embs is None:
-            return cls(leaf_ids=(), leaf_texts=(), leaf_metadatas=(), leaf_embs=_EMPTY_EMBS)
-        docs_norm = [
-            raw_docs[i] if i < len(raw_docs) and raw_docs[i] is not None else ""
-            for i in range(len(raw_ids))
-        ]
-        metas_norm: list[Mapping[str, Any]] = [
-            raw_metas[i] if i < len(raw_metas) and raw_metas[i] is not None else {}
-            for i in range(len(raw_ids))
-        ]
-        return cls._partition_records(
-            raw_ids, docs_norm, metas_norm, np.asarray(raw_embs, dtype=np.float32)
-        )
-
-    @classmethod
-    def _partition_records(
-        cls,
+    @staticmethod
+    def _split_partition(
         ids: Sequence[str],
         docs: Sequence[str],
         metas: Sequence[Mapping[str, Any]],
         embs: np.ndarray,
-    ) -> HybridIndex:
+    ) -> tuple[
+        list[str],
+        list[str],
+        list[Mapping[str, Any]],
+        np.ndarray,
+        list[str],
+        list[str],
+        list[Mapping[str, Any]],
+        np.ndarray,
+    ]:
         leaf_pos: list[int] = []
         sum_pos: list[int] = []
         for idx, meta in enumerate(metas):
@@ -305,15 +503,180 @@ class HybridIndex:
 
         leaf_embs = embs[leaf_pos] if leaf_pos and embs.size > 0 else _EMPTY_EMBS
         sum_embs = embs[sum_pos] if sum_pos and embs.size > 0 else _EMPTY_EMBS
+        return (
+            [ids[i] for i in leaf_pos],
+            [docs[i] for i in leaf_pos],
+            [metas[i] for i in leaf_pos],
+            leaf_embs,
+            [ids[i] for i in sum_pos],
+            [docs[i] for i in sum_pos],
+            [metas[i] for i in sum_pos],
+            sum_embs,
+        )
+
+    @classmethod
+    def _partition_records(
+        cls,
+        ids: Sequence[str],
+        docs: Sequence[str],
+        metas: Sequence[Mapping[str, Any]],
+        embs: np.ndarray,
+        *,
+        subwindow_embedder: Callable[[Sequence[str]], Sequence[Sequence[float]]] | None = None,
+    ) -> HybridIndex:
+        (
+            leaf_ids,
+            leaf_texts,
+            leaf_metadatas,
+            leaf_embs,
+            summary_ids,
+            summary_texts,
+            summary_metadatas,
+            summary_embs,
+        ) = cls._split_partition(ids, docs, metas, embs)
         return cls(
-            leaf_ids=[ids[i] for i in leaf_pos],
-            leaf_texts=[docs[i] for i in leaf_pos],
-            leaf_metadatas=[metas[i] for i in leaf_pos],
+            leaf_ids=leaf_ids,
+            leaf_texts=leaf_texts,
+            leaf_metadatas=leaf_metadatas,
             leaf_embs=leaf_embs,
-            summary_ids=[ids[i] for i in sum_pos],
-            summary_texts=[docs[i] for i in sum_pos],
-            summary_metadatas=[metas[i] for i in sum_pos],
-            summary_embs=sum_embs,
+            summary_ids=summary_ids,
+            summary_texts=summary_texts,
+            summary_metadatas=summary_metadatas,
+            summary_embs=summary_embs,
+            subwindow_embedder=subwindow_embedder,
+        )
+
+    def with_updated_documents(
+        self,
+        dirty_docs: set[str],
+        *,
+        ids: Sequence[str],
+        docs: Sequence[str],
+        metas: Sequence[Mapping[str, Any]],
+        embs: np.ndarray,
+        subwindow_embedder: Callable[[Sequence[str]], Sequence[Sequence[float]]] | None = None,
+    ) -> HybridIndex:
+        """Return a new HybridIndex replacing only *dirty_docs* without re-tokenizing others."""
+        if not dirty_docs:
+            return self
+
+        (
+            new_leaf_ids,
+            new_leaf_texts,
+            new_leaf_metas,
+            new_leaf_embs,
+            new_sum_ids,
+            new_sum_texts,
+            new_sum_metas,
+            new_sum_embs,
+        ) = self._split_partition(ids, docs, metas, embs)
+
+        keep_leaf_idx = [
+            i
+            for i, meta in enumerate(self.leaf_metadatas)
+            if str(meta.get("document_id") or "") not in dirty_docs
+        ]
+        keep_sum_idx = [
+            i
+            for i, meta in enumerate(self.summary_metadatas)
+            if str(meta.get("document_id") or "") not in dirty_docs
+        ]
+
+        merged_leaf_ids: list[str] = [self.leaf_ids[i] for i in keep_leaf_idx]
+        merged_leaf_texts: list[str] = [self.leaf_texts[i] for i in keep_leaf_idx]
+        merged_leaf_metas: list[Mapping[str, Any]] = [self.leaf_metadatas[i] for i in keep_leaf_idx]
+        merged_hashes: list[str] = [self.leaf_content_hashes[i] for i in keep_leaf_idx]
+        merged_counts: list[Counter[str]] = [self._leaf_token_counts[i] for i in keep_leaf_idx]
+        merged_lengths: list[float] = [float(self._leaf_lengths[i]) for i in keep_leaf_idx]
+
+        # Preserve existing sub-window vectors for untouched leaves (no re-embedding)
+        sub_blocks: list[np.ndarray] = []
+        sub_owners: list[np.ndarray] = []
+        for new_pos, old_pos in enumerate(keep_leaf_idx):
+            sub_idx = self.leaf_to_sub_indices[old_pos]
+            if sub_idx.size > 0 and self.sub_embs.shape[0] > 0:
+                sub_blocks.append(self.sub_embs[sub_idx])
+                sub_owners.append(np.full(sub_idx.size, new_pos, dtype=np.int32))
+
+        # Only tokenize / sub-window-embed dirty leaves whose content hash actually changed
+        pending_win_texts: list[str] = []
+        pending_win_owners: list[int] = []
+        for cid, text, meta in zip(new_leaf_ids, new_leaf_texts, new_leaf_metas, strict=True):
+            leaf_pos = len(merged_leaf_ids)
+            chash = compute_leaf_content_hash(cid, text)
+            prev_pos = self.id_to_leaf_idx.get(cid)
+            merged_leaf_ids.append(cid)
+            merged_leaf_texts.append(text)
+            merged_leaf_metas.append(meta)
+            merged_hashes.append(chash)
+
+            if prev_pos is not None and self.leaf_content_hashes[prev_pos] == chash:
+                merged_counts.append(self._leaf_token_counts[prev_pos])
+                merged_lengths.append(float(self._leaf_lengths[prev_pos]))
+                sub_idx = self.leaf_to_sub_indices[prev_pos]
+                if sub_idx.size > 0 and self.sub_embs.shape[0] > 0:
+                    sub_blocks.append(self.sub_embs[sub_idx])
+                    sub_owners.append(np.full(sub_idx.size, leaf_pos, dtype=np.int32))
+            else:
+                tokens = _tokenize(text)
+                merged_counts.append(Counter(tokens))
+                merged_lengths.append(float(len(tokens)))
+                if subwindow_embedder is not None:
+                    for w in _split_subwindow_texts(text):
+                        pending_win_texts.append(w)
+                        pending_win_owners.append(leaf_pos)
+
+        if pending_win_texts and subwindow_embedder is not None:
+            new_sub_vecs = _normalize_matrix(
+                np.asarray(subwindow_embedder(pending_win_texts), dtype=np.float32)
+            )
+            if new_sub_vecs.size > 0:
+                sub_blocks.append(new_sub_vecs)
+                sub_owners.append(np.asarray(pending_win_owners, dtype=np.int32))
+
+        kept_leaf_embs = self.leaf_embs[keep_leaf_idx] if keep_leaf_idx else _EMPTY_EMBS
+        norm_new_leaf_embs = _normalize_matrix(new_leaf_embs)
+        if kept_leaf_embs.size > 0 and norm_new_leaf_embs.size > 0:
+            merged_leaf_embs = np.vstack((kept_leaf_embs, norm_new_leaf_embs))
+        elif kept_leaf_embs.size > 0:
+            merged_leaf_embs = kept_leaf_embs
+        else:
+            merged_leaf_embs = norm_new_leaf_embs
+
+        kept_sum_embs = self.summary_embs[keep_sum_idx] if keep_sum_idx else _EMPTY_EMBS
+        norm_new_sum_embs = _normalize_matrix(new_sum_embs)
+        if kept_sum_embs.size > 0 and norm_new_sum_embs.size > 0:
+            merged_sum_embs = np.vstack((kept_sum_embs, norm_new_sum_embs))
+        elif kept_sum_embs.size > 0:
+            merged_sum_embs = kept_sum_embs
+        else:
+            merged_sum_embs = norm_new_sum_embs
+
+        merged_sum_ids = [self.summary_ids[i] for i in keep_sum_idx] + new_sum_ids
+        merged_sum_texts = [self.summary_texts[i] for i in keep_sum_idx] + new_sum_texts
+        merged_sum_metas: list[Mapping[str, Any]] = [
+            self.summary_metadatas[i] for i in keep_sum_idx
+        ] + new_sum_metas
+
+        merged_sub_embs = np.vstack(sub_blocks) if sub_blocks else _EMPTY_EMBS
+        merged_sub_to_leaf = np.concatenate(sub_owners) if sub_owners else _EMPTY_INT32
+        lengths_arr = np.asarray(merged_lengths, dtype=np.float32)
+        lengths_arr.flags.writeable = False
+
+        return HybridIndex(
+            leaf_ids=merged_leaf_ids,
+            leaf_texts=merged_leaf_texts,
+            leaf_metadatas=merged_leaf_metas,
+            leaf_embs=merged_leaf_embs,
+            summary_ids=merged_sum_ids,
+            summary_texts=merged_sum_texts,
+            summary_metadatas=merged_sum_metas,
+            summary_embs=merged_sum_embs,
+            sub_embs=merged_sub_embs,
+            sub_to_leaf=merged_sub_to_leaf,
+            leaf_content_hashes=merged_hashes,
+            leaf_token_counts=merged_counts,
+            leaf_lengths=lengths_arr,
         )
 
     def resolve_leaf_indices(self, filters: Mapping[str, Any] | None) -> np.ndarray | None:
@@ -657,8 +1020,102 @@ def _sqlite_fingerprint(persist_path: Path) -> tuple[int, int] | None:
 
 def clear_hybrid_index_cache() -> None:
     """Drop all cached :class:`HybridIndex` instances."""
+    global _CACHE_EPOCH
     with _HYBRID_CACHE_LOCK:
+        _CACHE_EPOCH += 1
         _HYBRID_INDEX_CACHE.clear()
+
+
+def _build_or_update_index(
+    store: ChromaVectorStore,
+    resolved: str,
+    cname: str,
+    *,
+    previous: HybridIndex | None,
+    previous_ver: int,
+    subwindow_embedder: Callable[[Sequence[str]], Sequence[Sequence[float]]] | None = None,
+    subwindow_cache_path: Path | str | None = None,
+) -> tuple[int, HybridIndex]:
+    target_ver = store_version(resolved, cname)
+    if previous is not None:
+        dirty_docs = dirty_documents_since(resolved, cname, previous_ver)
+        if dirty_docs is not None:
+            if not dirty_docs:
+                return target_ver, previous
+            raw = store.get_records_for_documents(dirty_docs, include_embeddings=True)
+            raw_ids = raw.get("ids") or []
+            raw_docs = raw.get("documents") or []
+            raw_metas = raw.get("metadatas") or []
+            raw_embs = raw.get("embeddings")
+            if raw_ids and raw_embs is not None:
+                docs_norm = [
+                    raw_docs[i] if i < len(raw_docs) and raw_docs[i] is not None else ""
+                    for i in range(len(raw_ids))
+                ]
+                metas_norm: list[Mapping[str, Any]] = [
+                    raw_metas[i] if i < len(raw_metas) and raw_metas[i] is not None else {}
+                    for i in range(len(raw_ids))
+                ]
+                updated = previous.with_updated_documents(
+                    dirty_docs,
+                    ids=raw_ids,
+                    docs=docs_norm,
+                    metas=metas_norm,
+                    embs=np.asarray(raw_embs, dtype=np.float32),
+                    subwindow_embedder=subwindow_embedder,
+                )
+                if subwindow_cache_path is not None:
+                    updated.save_subwindow_npz(subwindow_cache_path, cname)
+                return target_ver, updated
+            return target_ver, previous.with_updated_documents(
+                dirty_docs, ids=(), docs=(), metas=(), embs=_EMPTY_EMBS
+            )
+
+    built = HybridIndex.from_store(
+        store,
+        subwindow_embedder=subwindow_embedder,
+        subwindow_cache_path=subwindow_cache_path,
+    )
+    return target_ver, built
+
+
+def _run_single_flight_build(
+    key: tuple[str, str],
+    store: ChromaVectorStore,
+    inflight: _InFlightBuild,
+    epoch: int,
+    *,
+    previous: HybridIndex | None,
+    previous_ver: int,
+    subwindow_embedder: Callable[[Sequence[str]], Sequence[Sequence[float]]] | None = None,
+    subwindow_cache_path: Path | str | None = None,
+) -> HybridIndex:
+    resolved, cname = key
+    try:
+        target_ver, index = _build_or_update_index(
+            store,
+            resolved,
+            cname,
+            previous=previous,
+            previous_ver=previous_ver,
+            subwindow_embedder=subwindow_embedder,
+            subwindow_cache_path=subwindow_cache_path,
+        )
+        fp = _sqlite_fingerprint(Path(resolved))
+        now = time.monotonic()
+        with _HYBRID_CACHE_LOCK:
+            if epoch == _CACHE_EPOCH:
+                _HYBRID_INDEX_CACHE[key] = (target_ver, now, fp, index)
+        inflight.result = index
+        return index
+    except BaseException as exc:
+        inflight.error = exc
+        raise
+    finally:
+        with _HYBRID_CACHE_LOCK:
+            if _INFLIGHT_BUILDS.get(key) is inflight:
+                _INFLIGHT_BUILDS.pop(key, None)
+        inflight.done.set()
 
 
 def get_hybrid_index(
@@ -666,13 +1123,22 @@ def get_hybrid_index(
     *,
     persist_path: Path | str | None = None,
     collection_name: str | None = None,
+    allow_stale_during_rebuild: bool = False,
+    subwindow_embedder: Callable[[Sequence[str]], Sequence[Sequence[float]]] | None = None,
+    subwindow_cache_path: Path | str | None = None,
 ) -> HybridIndex:
-    """Return a cached :class:`HybridIndex` without calling ``collection.count()`` on hits."""
+    """Return a cached :class:`HybridIndex` with single-flight + incremental updates."""
     resolved = str(Path(persist_path if persist_path is not None else store.persist_path).resolve())
     cname = str(collection_name if collection_name is not None else store.collection_name)
     key = (resolved, cname)
     ver = store_version(resolved, cname)
     now = time.monotonic()
+
+    previous: HybridIndex | None = None
+    previous_ver = -1
+    inflight_to_wait: _InFlightBuild | None = None
+    new_inflight: _InFlightBuild | None = None
+    epoch = 0
 
     with _HYBRID_CACHE_LOCK:
         cached = _HYBRID_INDEX_CACHE.get(key)
@@ -685,17 +1151,61 @@ def get_hybrid_index(
                 if fp == cached_fp:
                     _HYBRID_INDEX_CACHE[key] = (cached_ver, now, cached_fp, index)
                     return index
+            previous = index
+            previous_ver = cached_ver
 
-    index = HybridIndex.from_store(store)
-    fp = _sqlite_fingerprint(Path(resolved))
-    with _HYBRID_CACHE_LOCK:
-        _HYBRID_INDEX_CACHE[key] = (ver, now, fp, index)
-    return index
+            if allow_stale_during_rebuild:
+                if key not in _INFLIGHT_BUILDS:
+                    bg_inflight = _InFlightBuild()
+                    _INFLIGHT_BUILDS[key] = bg_inflight
+                    bg_epoch = _CACHE_EPOCH
+                    thread = threading.Thread(
+                        target=_run_single_flight_build,
+                        args=(key, store, bg_inflight, bg_epoch),
+                        kwargs={
+                            "previous": previous,
+                            "previous_ver": previous_ver,
+                            "subwindow_embedder": subwindow_embedder,
+                            "subwindow_cache_path": subwindow_cache_path,
+                        },
+                        daemon=True,
+                    )
+                    thread.start()
+                return previous
+
+        existing_inflight = _INFLIGHT_BUILDS.get(key)
+        if existing_inflight is not None:
+            inflight_to_wait = existing_inflight
+        else:
+            new_inflight = _InFlightBuild()
+            _INFLIGHT_BUILDS[key] = new_inflight
+            epoch = _CACHE_EPOCH
+
+    if inflight_to_wait is not None:
+        inflight_to_wait.done.wait()
+        if inflight_to_wait.error is not None:
+            raise inflight_to_wait.error
+        assert inflight_to_wait.result is not None
+        return inflight_to_wait.result
+
+    assert new_inflight is not None
+    return _run_single_flight_build(
+        key,
+        store,
+        new_inflight,
+        epoch,
+        previous=previous,
+        previous_ver=previous_ver,
+        subwindow_embedder=subwindow_embedder,
+        subwindow_cache_path=subwindow_cache_path,
+    )
 
 
 __all__ = [
     "HybridIndex",
     "clear_hybrid_index_cache",
+    "compute_corpus_digest",
+    "compute_leaf_content_hash",
     "get_hybrid_index",
     "normalize_query_vec",
 ]

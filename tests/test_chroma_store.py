@@ -333,6 +333,23 @@ class ChromaVectorStoreTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.store._reopen_collection()
 
+    def test_close_does_not_bump_store_version(self) -> None:
+        from indexing.vector_store.chroma_store import store_version
+
+        self.store.insert("c1", "doc_1", "Hello", [1.0, 0.0], {"level": 0})
+        ver_after_write = store_version(self.temp_directory.name, self.store.collection_name)
+
+        ro_store = ChromaVectorStore(
+            persist_path=self.temp_directory.name, collection_name=self.store.collection_name
+        )
+        _ = ro_store.list_document_ids()
+        ro_store.close()
+
+        self.assertEqual(
+            store_version(self.temp_directory.name, self.store.collection_name),
+            ver_after_write,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
