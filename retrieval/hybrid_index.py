@@ -267,7 +267,7 @@ class HybridIndex:
             embs: np.ndarray = snapshot.embs
             return cls._partition_records(ids, docs, metas, embs)
 
-        raw = store._collection.get(include=["documents", "metadatas", "embeddings"])
+        raw = store.get_all_records(include_embeddings=True)
         raw_ids = raw.get("ids") or []
         raw_docs = raw.get("documents") or []
         raw_metas = raw.get("metadatas") or []
