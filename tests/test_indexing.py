@@ -198,5 +198,23 @@ class IndexingTests(unittest.TestCase):
                 chunk_text("Some text.", **options)
 
 
+class LinearChunkingComplexityTests(unittest.TestCase):
+    def test_chunk_text_does_not_re_encode_sentences_quadratically(self) -> None:
+        """Each chunk should be emitted without quadratic count_tokens calls."""
+        from unittest.mock import patch
+
+        import indexing.chunker as chunker_mod
+
+        text = " ".join(f"Sentence number {i} tests linear chunking behavior." for i in range(250))
+        with patch.object(chunker_mod, "count_tokens", wraps=chunker_mod.count_tokens) as tok_spy:
+            chunks = chunker_mod.chunk_text(
+                text, chunk_size=120, overlap=20, document_id="doc_linear"
+            )
+        self.assertGreater(len(chunks), 10)
+        # Previously: quadratic inner-loop re-encoding (~200+ count_tokens calls).
+        # Now: count_tokens runs only for emitted chunks and +-4 boundary checks.
+        self.assertLessEqual(tok_spy.call_count, 5 * len(chunks) + 4)
+
+
 if __name__ == "__main__":
     unittest.main()

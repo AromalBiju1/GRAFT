@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import gc
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, TypeGuard, TypeVar, cast
 
 import chromadb
 import numpy as np
@@ -25,6 +25,19 @@ DENSE_CACHE_MAX_NODES = 100_000
 _EMPTY_INT32 = np.empty(0, dtype=np.int32)
 _EMPTY_EMBS = np.empty((0, 0), dtype=np.float32)
 _EMPTY_EMBS.flags.writeable = False
+_T = TypeVar("_T")
+
+
+def _is_stale_hnsw_error(exc: BaseException) -> bool:
+    """Return True when Chroma fails with a stale-HNSW 'Nothing found on disk' error."""
+    seen: set[int] = set()
+    curr: BaseException | None = exc
+    while curr is not None and id(curr) not in seen:
+        seen.add(id(curr))
+        if "nothing found on disk" in str(curr).lower():
+            return True
+        curr = curr.__cause__ or curr.__context__
+    return False
 
 
 class _UnsupportedFilter(Exception):
@@ -359,11 +372,34 @@ class ChromaVectorStore:
         self.collection_name = str(collection_name)
         self._cache_key = _store_key(self.persist_path, self.collection_name)
         self._closed = False
+        self._op_lock = threading.RLock()
         self._client = chromadb.PersistentClient(path=str(self.persist_path))
-        self._collection = self._client.get_or_create_collection(
-            name=collection_name,
+        self._collection = self._open_collection()
+
+    def _open_collection(self) -> Any:
+        return self._client.get_or_create_collection(
+            name=self.collection_name,
             metadata={"hnsw:space": "cosine"},
         )
+
+    def _reopen_collection(self) -> None:
+        with self._op_lock:
+            if self._closed:
+                raise RuntimeError("ChromaVectorStore is closed")
+            self._collection = self._open_collection()
+
+    def _run_chroma(self, op: Callable[[Any], _T]) -> _T:
+        """Serialize Chroma calls and reopen/retry once on stale-HNSW disk errors."""
+        with self._op_lock:
+            if self._closed:
+                raise RuntimeError("ChromaVectorStore is closed")
+            try:
+                return op(self._collection)
+            except Exception as exc:
+                if not _is_stale_hnsw_error(exc):
+                    raise
+                self._reopen_collection()
+                return op(self._collection)
 
     def insert(
         self,
@@ -382,11 +418,13 @@ class ChromaVectorStore:
             chunk_id, document_id, text, embedding, metadata
         )
         embeddings: list[Sequence[float] | Sequence[int]] = [vector]
-        self._collection.upsert(
-            ids=[record_id],
-            documents=[document],
-            embeddings=embeddings,
-            metadatas=[record_metadata],
+        self._run_chroma(
+            lambda col: col.upsert(
+                ids=[record_id],
+                documents=[document],
+                embeddings=embeddings,
+                metadatas=[record_metadata],
+            )
         )
         _bump_store_version(self.persist_path, self.collection_name)
 
@@ -415,11 +453,13 @@ class ChromaVectorStore:
         if not prepared:
             return
         embeddings: list[Sequence[float] | Sequence[int]] = [p[2] for p in prepared]
-        self._collection.upsert(
-            ids=[p[0] for p in prepared],
-            documents=[p[1] for p in prepared],
-            embeddings=embeddings,
-            metadatas=[p[3] for p in prepared],
+        self._run_chroma(
+            lambda col: col.upsert(
+                ids=[p[0] for p in prepared],
+                documents=[p[1] for p in prepared],
+                embeddings=embeddings,
+                metadatas=[p[3] for p in prepared],
+            )
         )
         _bump_store_version(self.persist_path, self.collection_name)
 
@@ -447,9 +487,11 @@ class ChromaVectorStore:
 
     def _scan_max_level(self) -> int:
         with suppress(Exception):
-            got = self._collection.get(
-                where=cast("Where", {"level": {"$gte": 1}}),
-                include=["metadatas"],
+            got = self._run_chroma(
+                lambda col: col.get(
+                    where=cast("Where", {"level": {"$gte": 1}}),
+                    include=["metadatas"],
+                )
             )
             levels: list[int] = []
             for m in got.get("metadatas") or []:
@@ -462,25 +504,28 @@ class ChromaVectorStore:
         return 0
 
     def _build_dense_snapshot(self, version: int) -> _DenseSnapshot | None:
-        total_count = int(self._collection.count())
-        if total_count == 0:
-            return _DenseSnapshot(
-                version=version,
-                total_count=0,
-                max_level=0,
-                id_to_idx={},
-                level_slices={},
-                doc_indices={},
-            )
-        if total_count > DENSE_CACHE_MAX_NODES:
-            return _DenseSnapshot(
-                version=version,
-                total_count=total_count,
-                max_level=self._scan_max_level(),
-                oversized=True,
-            )
+        with self._op_lock:
+            total_count = int(self._run_chroma(lambda col: col.count()))
+            if total_count == 0:
+                return _DenseSnapshot(
+                    version=version,
+                    total_count=0,
+                    max_level=0,
+                    id_to_idx={},
+                    level_slices={},
+                    doc_indices={},
+                )
+            if total_count > DENSE_CACHE_MAX_NODES:
+                return _DenseSnapshot(
+                    version=version,
+                    total_count=total_count,
+                    max_level=self._scan_max_level(),
+                    oversized=True,
+                )
 
-        res = self._collection.get(include=["documents", "metadatas", "embeddings"])
+            res = self._run_chroma(
+                lambda col: col.get(include=["documents", "metadatas", "embeddings"])
+            )
         raw_ids = res.get("ids") or []
         raw_docs = res.get("documents") or []
         raw_metas = res.get("metadatas") or []
@@ -615,7 +660,7 @@ class ChromaVectorStore:
             if include_embeddings
             else ["documents", "metadatas"]
         )
-        res = self._collection.get(ids=list(ids), include=include)
+        res = self._run_chroma(lambda col: col.get(ids=list(ids), include=include))
         raw_ids = res.get("ids") or []
         raw_docs = res.get("documents") or []
         raw_metas = res.get("metadatas") or []
@@ -702,7 +747,7 @@ class ChromaVectorStore:
         if filters:
             query_args["where"] = dict(filters)
 
-        response = self._collection.query(**query_args)
+        response = self._run_chroma(lambda col: col.query(**query_args))
         ids = response.get("ids", [[]])[0]
         documents = (response.get("documents") or [[]])[0]
         metadatas = (response.get("metadatas") or [[]])[0]
@@ -724,12 +769,21 @@ class ChromaVectorStore:
             )
         return results
 
+    def get_all_records(self, *, include_embeddings: bool = True) -> dict[str, Any]:
+        """Fetch all stored records through the serialized, retry-safe Chroma wrapper."""
+        include: Include = (
+            ["documents", "metadatas", "embeddings"]
+            if include_embeddings
+            else ["documents", "metadatas"]
+        )
+        return dict(self._run_chroma(lambda col: col.get(include=include)))
+
     def list_document_ids(self) -> set[str]:
         """Return distinct ``document_id`` values currently stored in the collection."""
         snapshot = self._get_dense_snapshot()
         if snapshot is not None and not snapshot.oversized:
             return {did for did in (snapshot.doc_indices or {}) if did}
-        response = self._collection.get(include=["metadatas"])
+        response = self._run_chroma(lambda col: col.get(include=["metadatas"]))
         metadatas = response.get("metadatas") or []
         return {
             str(meta["document_id"])
@@ -739,22 +793,23 @@ class ChromaVectorStore:
 
     def close(self) -> None:
         """Release ChromaDB resources held by this store instance."""
-        if self._closed:
-            return
-        self._closed = True
-        _bump_store_version(self.persist_path, self.collection_name)
-        with suppress(AttributeError):
-            del self._collection
-        try:
-            close_fn = getattr(self._client, "close", None)
-            if callable(close_fn):
-                close_fn()
-        finally:
+        with self._op_lock:
+            if self._closed:
+                return
+            self._closed = True
+            _bump_store_version(self.persist_path, self.collection_name)
             with suppress(AttributeError):
-                del self._client
-            # Break internal SQLite/HNSW reference cycles promptly so Windows
-            # releases file locks before TemporaryDirectory teardown runs.
-            gc.collect()
+                del self._collection
+            try:
+                close_fn = getattr(self._client, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            finally:
+                with suppress(AttributeError):
+                    del self._client
+                # Break internal SQLite/HNSW reference cycles promptly so Windows
+                # releases file locks before TemporaryDirectory teardown runs.
+                gc.collect()
 
     @classmethod
     def shared(

@@ -274,6 +274,65 @@ class ChromaVectorStoreTests(unittest.TestCase):
         self.store.insert("l4", "d1", "Root", [0.0, 1.0], {"level": 4})
         self.assertEqual(self.store.max_level(), 4)
 
+    def test_recovers_from_stale_hnsw_error_and_reopens_collection(self) -> None:
+        from unittest.mock import patch
+
+        from retrieval.hybrid_index import HybridIndex
+
+        self.store.insert("c1", "doc_1", "Hello", [1.0, 0.0], {"level": 0})
+        self.store.insert("c2", "doc_2", "World", [0.0, 1.0], {"level": 0})
+
+        stale_exc = RuntimeError("Error creating hnsw segment reader: Nothing found on disk")
+        with (
+            patch.object(
+                self.store._client,
+                "get_or_create_collection",
+                wraps=self.store._client.get_or_create_collection,
+            ) as reopen_spy,
+            patch.object(self.store._collection, "get", side_effect=stale_exc),
+        ):
+            doc_ids = self.store.list_document_ids()
+
+        self.assertEqual(doc_ids, {"doc_1", "doc_2"})
+        self.assertEqual(reopen_spy.call_count, 1)
+
+        # HybridIndex.from_store fallback also recovers via store.get_all_records()
+        with (
+            patch.object(self.store, "_get_dense_snapshot", return_value=None),
+            patch.object(
+                self.store._client,
+                "get_or_create_collection",
+                wraps=self.store._client.get_or_create_collection,
+            ) as reopen_spy2,
+            patch.object(self.store._collection, "get", side_effect=stale_exc),
+        ):
+            idx = HybridIndex.from_store(self.store)
+
+        self.assertEqual(len(idx.leaf_ids), 2)
+        self.assertEqual(reopen_spy2.call_count, 1)
+
+        # Non-stale errors propagate without reopening
+        with (
+            patch.object(
+                self.store._client,
+                "get_or_create_collection",
+                wraps=self.store._client.get_or_create_collection,
+            ) as reopen_spy3,
+            patch.object(
+                self.store._collection, "get", side_effect=RuntimeError("unrelated failure")
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            self.store.get_all_records()
+        self.assertEqual(reopen_spy3.call_count, 0)
+
+        # Closed store rejects operations cleanly
+        self.store.close()
+        with self.assertRaises(RuntimeError):
+            self.store.get_all_records()
+        with self.assertRaises(RuntimeError):
+            self.store._reopen_collection()
+
 
 if __name__ == "__main__":
     unittest.main()

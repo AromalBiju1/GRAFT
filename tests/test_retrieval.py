@@ -172,3 +172,386 @@ class TestDenseCacheHotPath:
                 assert hits
                 if depth == 0:
                     assert {h["metadata"]["level"] for h in hits} == {0}
+
+
+class TestHybridIndexOptimizations:
+    def test_warm_get_hybrid_index_and_retrieve_adaptive_skip_collection_count(
+        self, collection: Path
+    ) -> None:
+        from unittest.mock import patch
+
+        from retrieval import clear_hybrid_index_cache, get_hybrid_index, retrieve_adaptive
+        from vector_store import ChromaVectorStore
+
+        clear_hybrid_index_cache()
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path,
+            collection_name=settings.chroma_collection + "_stub_16",
+        )
+        try:
+            q_vec = embed_text("reliable delivery")
+            first_hits = retrieve_adaptive(
+                "reliable delivery", q_vec, retrieval_depth=0, n_results=3
+            )
+            assert first_hits
+
+            with (
+                patch.object(
+                    store._collection,
+                    "count",
+                    side_effect=AssertionError("collection.count must not be called"),
+                ),
+                patch.object(
+                    store._collection,
+                    "query",
+                    side_effect=AssertionError("collection.query must not be called"),
+                ),
+                patch.object(
+                    store._collection,
+                    "get",
+                    side_effect=AssertionError("collection.get must not be called"),
+                ),
+            ):
+                idx = get_hybrid_index(store)
+                assert idx.leaf_ids
+                warm_hits = retrieve_adaptive(
+                    "reliable delivery", q_vec, retrieval_depth=0, n_results=3
+                )
+                assert [h["chunk_id"] for h in warm_hits] == [h["chunk_id"] for h in first_hits]
+        finally:
+            clear_hybrid_index_cache()
+            ChromaVectorStore.reset_shared_cache()
+
+    def test_hybrid_index_invalidates_on_store_write(self, collection: Path) -> None:
+        from retrieval import clear_hybrid_index_cache, get_hybrid_index, retrieve_adaptive
+        from vector_store import ChromaVectorStore
+
+        clear_hybrid_index_cache()
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path,
+            collection_name=settings.chroma_collection + "_stub_16",
+        )
+        try:
+            idx_before = get_hybrid_index(store)
+            assert "new_doc" not in idx_before.doc_to_leaf_indices
+
+            store.insert(
+                "new_leaf_1",
+                "new_doc",
+                "TLS_AES_128_GCM_SHA256 cipher suite specification",
+                embed_text("TLS_AES_128_GCM_SHA256 cipher suite specification"),
+                {"level": 0, "node_id": "new_leaf_1"},
+            )
+            idx_after = get_hybrid_index(store)
+            assert idx_after is not idx_before
+            assert "new_doc" in idx_after.doc_to_leaf_indices
+
+            hits = retrieve_adaptive(
+                "TLS_AES_128_GCM_SHA256",
+                embed_text("TLS_AES_128_GCM_SHA256"),
+                retrieval_depth=0,
+                filters={"document_id": "new_doc"},
+            )
+            assert [h["chunk_id"] for h in hits] == ["new_leaf_1"]
+        finally:
+            clear_hybrid_index_cache()
+            ChromaVectorStore.reset_shared_cache()
+
+    def test_inverted_filters_doc_slicing_and_subwindow_gating(self) -> None:
+        import numpy as np
+
+        from retrieval.hybrid_index import HybridIndex, normalize_query_vec
+
+        rng = np.random.default_rng(42)
+        n_leaves = 200
+        dim = 16
+        embs = rng.standard_normal((n_leaves, dim)).astype(np.float32)
+        # Pin leaf 5 (in 1706.pdf) closely aligned to unit axis 0, and leaf 150 aligned to axis 1
+        embs[5] = np.array([1.0] + [0.0] * (dim - 1), dtype=np.float32)
+        embs[150] = np.array([0.0, 1.0] + [0.0] * (dim - 2), dtype=np.float32)
+
+        metas = [
+            {
+                "document_id": "1706.pdf" if i < 10 else f"doc_{i // 10}",
+                "level": 0,
+                "tag": "attention" if i == 5 else "other",
+                "rank": i,
+            }
+            for i in range(n_leaves)
+        ]
+        texts = [
+            f"Attention mechanism leaf {i}" if i == 5 else f"Generic background chunk {i}"
+            for i in range(n_leaves)
+        ]
+
+        # Sub-windows: sub 0 belongs to leaf 150 and aligns strongly with axis 2
+        sub_embs = np.zeros((4, dim), dtype=np.float32)
+        sub_embs[0, 2] = 0.99
+        sub_embs[1:, 3] = 0.50
+
+        index = HybridIndex(
+            leaf_ids=[f"leaf_{i}" for i in range(n_leaves)],
+            leaf_texts=texts,
+            leaf_metadatas=metas,
+            leaf_embs=embs,
+            summary_ids=["sum_1", "sum_2"],
+            summary_texts=["Summary 1", "Summary 2"],
+            summary_metadatas=[
+                {"document_id": "1706.pdf", "level": 1, "child_ids": "leaf_5,leaf_6"},
+                {"document_id": "doc_15", "level": 2, "child_ids": "sum_1,leaf_150"},
+            ],
+            summary_embs=np.array(
+                [[1.0] + [0.0] * (dim - 1), [0.0, 1.0] + [0.0] * (dim - 2)],
+                dtype=np.float32,
+            ),
+            sub_embs=sub_embs,
+            sub_to_leaf=[150, 0, 1, 2],
+        )
+
+        # 1. O(1) filter_mask & resolve_leaf_indices for single, $in, and compound filters
+        mask_single = index.filter_mask({"document_id": "1706.pdf"})
+        assert mask_single is not None
+        assert int(mask_single.sum()) == 10
+        missing_idx = index.resolve_leaf_indices({"document_id": "missing"})
+        assert missing_idx is not None
+        assert missing_idx.size == 0
+
+        in_idx = index.resolve_leaf_indices({"document_id": {"$in": ["1706.pdf", "doc_15"]}})
+        assert in_idx is not None and in_idx.size == 20
+        compound_idx = index.resolve_leaf_indices(
+            {"document_id": "1706.pdf", "tag": "attention", "rank": {"$gte": 5}}
+        )
+        assert compound_idx is not None and list(compound_idx) == [5]
+        or_idx = index.resolve_leaf_indices({"$or": [{"tag": "attention"}, {"rank": 150}]})
+        assert or_idx is not None and set(or_idx.tolist()) == {5, 150}
+
+        # 2. Doc-scoped slicing scores only the 10 rows of 1706.pdf
+        q_axis0 = normalize_query_vec([1.0] + [0.0] * (dim - 1))
+        doc_idx = index.resolve_leaf_indices({"document_id": "1706.pdf"})
+        row_ids, scores = index.leaf_similarity_vector(
+            q_axis0, candidate_indices=doc_idx, already_normalized=True
+        )
+        assert row_ids.shape == (10,)
+        assert scores.shape == (10,)
+        hits = index.gather_top_k(row_ids, scores, 1)
+        assert hits[0]["chunk_id"] == "leaf_5"
+
+        # 3. Confident simple query skips sub-windows; low-confidence query refines top-M
+        class _ExplodingSubs:
+            shape = (4, dim)
+
+            def __getitem__(self, item: object) -> np.ndarray:
+                raise AssertionError("sub_embs must be skipped on confident queries")
+
+        saved_subs = index.sub_embs
+        index.sub_embs = _ExplodingSubs()  # type: ignore[assignment]
+        _, conf_scores = index.score_leaves(
+            q_axis0, candidate_indices=doc_idx, subwindow_threshold=0.45
+        )
+        assert float(conf_scores.max()) >= 0.99
+        index.sub_embs = saved_subs
+
+        # Query aligned with axis 2: leaf_150 has low leaf sim, so sub_embs[0] boosts it
+        q_axis2 = normalize_query_vec([0.0, 0.0, 1.0] + [0.0] * (dim - 3))
+        all_ids, refined_scores = index.score_leaves(
+            q_axis2, candidate_indices=None, subwindow_threshold=0.95, top_m_leaves=200
+        )
+        top_hit = index.gather_top_k(all_ids, refined_scores, 1)[0]
+        assert top_hit["chunk_id"] == "leaf_150"
+        assert top_hit["score"] > 0.95
+
+        # 4. Summary indices & BM25 scoped accumulation
+        sum_idx = index.resolve_summary_indices(max_level=1, filters={"document_id": "1706.pdf"})
+        assert sum_idx is not None and list(sum_idx) == [0]
+        sum_rows, sum_scores = index.summary_similarity_vector(
+            q_axis0, candidate_indices=sum_idx, already_normalized=True
+        )
+        assert list(sum_rows) == [0] and float(sum_scores[0]) > 0.99
+        bm25 = index.bm25_scores(["attention", "mechanism"], candidate_indices=doc_idx)
+        assert bm25.shape == (10,)
+        assert int(np.argmax(bm25)) == 5
+
+    def test_retrieve_adaptive_preserves_multihop_diversity_and_validation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from retrieval import clear_hybrid_index_cache, retrieve_adaptive
+        from vector_store import ChromaVectorStore
+
+        monkeypatch.setattr(settings, "embedding_provider", "stub")
+        monkeypatch.setattr(settings, "chroma_path", tmp_path / "chroma")
+        clear_hybrid_index_cache()
+        try:
+            with pytest.raises(ValueError):
+                retrieve_adaptive("test", [], n_results=5)
+            with pytest.raises(ValueError):
+                retrieve_adaptive("test", embed_text("test"), n_results=0)
+
+            assert retrieve_adaptive("empty", embed_text("empty")) == []
+
+            from indexing.pipeline import index_document
+
+            index_document(
+                "RFC 793 was published in September 1981 and defines TCP.",
+                document_id="rfc-editor.org_rfc_rfc793.txt",
+                source="rfc793.pdf",
+            )
+            index_document(
+                "RFC 9293 was published in August 2022 and obsoletes RFC 793.",
+                document_id="rfc9293",
+                source="rfc9293.pdf",
+            )
+
+            query = "Comparing RFC 793 with RFC 9293, how many years separate their dates?"
+            hits = retrieve_adaptive(
+                query,
+                embed_text(query),
+                retrieval_depth=2,
+                activated_modules=["fact_lookup", "multi_hop"],
+                n_results=4,
+                embedder=embed_text,
+            )
+            doc_ids = {h["metadata"]["document_id"] for h in hits[:2]}
+            assert doc_ids == {"rfc-editor.org_rfc_rfc793.txt", "rfc9293"}
+
+            # Identifier + depth=1 summary expansion + comparison split fallback
+            ident_hits = retrieve_adaptive(
+                "TLS_AES_128_GCM_SHA256 versus ConvS2S; compare Transformer with BLEU",
+                embed_text("TLS_AES_128_GCM_SHA256"),
+                retrieval_depth=1,
+                n_results=2,
+                embedder=embed_text,
+            )
+            assert ident_hits
+
+            # Explicit document_id filter stays scoped even if confidence is low
+            pinned_hits = retrieve_adaptive(
+                "unrelated query",
+                embed_text("unrelated query"),
+                retrieval_depth=0,
+                filters={"document_id": "rfc9293"},
+                n_results=5,
+                subwindow_threshold=0.99,
+            )
+            assert all(h["metadata"]["document_id"] == "rfc9293" for h in pinned_hits)
+        finally:
+            clear_hybrid_index_cache()
+            ChromaVectorStore.reset_shared_cache()
+
+    def test_hybrid_index_operators_fallback_and_cross_proc_refresh(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import numpy as np
+
+        from retrieval import clear_hybrid_index_cache, get_hybrid_index, retrieve_adaptive
+        from retrieval.hybrid_index import HybridIndex, normalize_query_vec
+        from vector_store import ChromaVectorStore
+
+        monkeypatch.setattr(settings, "embedding_provider", "stub")
+        monkeypatch.setattr(settings, "chroma_path", tmp_path / "chroma")
+        clear_hybrid_index_cache()
+
+        # Cover $and, $eq, $in, $gt/$lt/$lte, unfiltered BM25, and argpartition top-k
+        dim = 8
+        embs = np.eye(4, dim, dtype=np.float32)
+        index = HybridIndex(
+            leaf_ids=["l0", "l1", "l2", "l3"],
+            leaf_texts=["alpha beta", "gamma delta", "alpha gamma", ""],
+            leaf_metadatas=[
+                {"document_id": "d1", "level": 0, "score_num": 10},
+                {"document_id": "d1", "level": 0, "score_num": 20},
+                {"document_id": "d2", "level": 0, "score_num": 30},
+                {"document_id": "d2", "level": 0, "score_num": 40},
+            ],
+            leaf_embs=embs,
+            summary_ids=["s1", "s2"],
+            summary_texts=["Sum 1", "Sum 2"],
+            summary_metadatas=[
+                {"document_id": "d1", "level": 1, "child_ids": "l0,l1"},
+                {"document_id": "d2", "level": 2, "child_ids": "s1,l2"},
+            ],
+            summary_embs=embs[:2],
+        )
+        assert index.resolve_leaf_indices(None) is None
+        assert index.filter_mask(None) is None
+        and_idx = index.resolve_leaf_indices(
+            {"$and": [{"score_num": {"$gt": 5, "$lt": 25}}, {"document_id": {"$eq": "d1"}}]}
+        )
+        assert and_idx is not None and and_idx.tolist() == [0, 1]
+        lte_idx = index.resolve_leaf_indices({"score_num": {"$lte": 10}})
+        assert lte_idx is not None and lte_idx.tolist() == [0]
+        empty_in = index.resolve_leaf_indices({"document_id": {"$in": ["missing"]}})
+        assert empty_in is not None and empty_in.tolist() == []
+        lvl2_idx = index.resolve_summary_indices(levels=[2], filters={"document_id": "d2"})
+        assert lvl2_idx is not None and lvl2_idx.tolist() == [1]
+        assert index.bm25_scores(["alpha"], candidate_indices=None)[0] > 0.0
+        assert index.bm25_scores([], candidate_indices=None).sum() == 0.0
+        assert (
+            len(
+                index.gather_top_k(
+                    np.arange(4, dtype=np.int32), np.array([4, 3, 2, 1], dtype=np.float32), 2
+                )
+            )
+            == 2
+        )
+
+        q = normalize_query_vec([1.0] + [0.0] * (dim - 1))
+        assert (
+            index.summary_similarity_vector(q, candidate_indices=None, already_normalized=True)[
+                0
+            ].size
+            == 2
+        )
+
+        # Cover store._collection.get fallback + throttled stat check + low-confidence widening
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path,
+            collection_name=settings.chroma_collection + "_stub_16",
+        )
+        try:
+            store.insert_many(
+                [
+                    {
+                        "chunk_id": "c_rfc793",
+                        "document_id": "rfc793",
+                        "text": "RFC 793 TCP window",
+                        "embedding": embed_text("RFC 793 TCP window"),
+                        "metadata": {"level": 0, "node_id": "c_rfc793"},
+                    },
+                    {
+                        "chunk_id": "c_other",
+                        "document_id": "other_doc",
+                        "text": "Unrelated topic",
+                        "embedding": embed_text("quantum entanglement"),
+                        "metadata": {"level": 0, "node_id": "c_other"},
+                    },
+                ]
+            )
+            with monkeypatch.context() as mp:
+                mp.setattr(store, "_get_dense_snapshot", lambda: None)
+                clear_hybrid_index_cache()
+                idx_fallback = get_hybrid_index(store)
+                assert len(idx_fallback.leaf_ids) == 2
+
+            # Advance monotonic clock past 1s to exercise _sqlite_fingerprint fast reuse
+            import retrieval.hybrid_index as hi
+
+            base_t = 1000.0
+            with monkeypatch.context() as mp:
+                mp.setattr(hi.time, "monotonic", lambda: base_t)
+                clear_hybrid_index_cache()
+                idx1 = get_hybrid_index(store)
+                mp.setattr(hi.time, "monotonic", lambda: base_t + 2.0)
+                idx2 = get_hybrid_index(store)
+                assert idx1 is idx2
+
+            # Spec-scoped query that falls back when query matches another doc better
+            hits = retrieve_adaptive(
+                "RFC 793 quantum entanglement",
+                embed_text("quantum entanglement"),
+                retrieval_depth=0,
+                n_results=2,
+            )
+            assert any(h["chunk_id"] == "c_other" for h in hits)
+        finally:
+            clear_hybrid_index_cache()
+            ChromaVectorStore.reset_shared_cache()

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import re
+from collections.abc import Callable
 from functools import lru_cache
 
 import tiktoken
@@ -19,6 +21,33 @@ def _encoding() -> tiktoken.Encoding:
 def count_tokens(text: str) -> int:
     """Count ordinary text, including literal special-token strings."""
     return len(_encoding().encode(text, disallowed_special=()))
+
+
+def _build_span_counter(text: str) -> Callable[[int, int], int]:
+    """Encode *text* once and return an O(log N) span token counter."""
+    encoding = _encoding()
+    tokens = encoding.encode(text, disallowed_special=())
+    _, offsets = encoding.decode_with_offsets(tokens)
+    total = len(offsets)
+
+    def span_tokens(start: int, end: int) -> int:
+        if end <= start:
+            return 0
+        s_i = start
+        while s_i < end and text[s_i].isspace():
+            s_i += 1
+        if s_i >= end:
+            return 0
+        e_i = end
+        while e_i > s_i and text[e_i - 1].isspace():
+            e_i -= 1
+        lo = bisect.bisect_left(offsets, s_i)
+        if lo > 0 and offsets[lo - 1] < s_i and text[offsets[lo - 1] : s_i].isspace():
+            lo -= 1
+        hi = bisect.bisect_left(offsets, e_i)
+        return max(0, min(total, hi) - lo)
+
+    return span_tokens
 
 
 def _boundaries(text: str) -> tuple[list[int], set[int]]:
@@ -53,13 +82,34 @@ def chunk_text(
 
     text = text.strip()
     ends, paragraph_ends = _boundaries(text)
+    if not ends:
+        return []
+    span_tokens = _build_span_counter(text)
+    tok_cache: dict[tuple[int, int], int] = {}
+
+    def exact_tokens(st: int, en: int) -> int:
+        key = (st, en)
+        cached = tok_cache.get(key)
+        if cached is None:
+            cached = count_tokens(text[st:en].strip())
+            tok_cache[key] = cached
+        return cached
+
+    def exact_fits(st: int, en: int) -> bool:
+        est = span_tokens(st, en)
+        if est <= chunk_size - 4:
+            return True
+        if est >= chunk_size + 4:
+            return False
+        return exact_tokens(st, en) <= chunk_size
+
     chunks: list[dict] = []
     start = 0
     next_unit = 0
     while next_unit < len(ends):
         fitting: list[int] = []
         for unit in range(next_unit, len(ends)):
-            if count_tokens(text[start : ends[unit]].strip()) > chunk_size:
+            if not exact_fits(start, ends[unit]):
                 break
             fitting.append(unit)
         if fitting:
@@ -78,7 +128,7 @@ def chunk_text(
                 "document_id": document_id,
                 "text": value,
                 "chunk_index": index,
-                "token_count": count_tokens(value),
+                "token_count": exact_tokens(start, end),
             }
         )
         next_unit = last + 1
@@ -92,15 +142,21 @@ def chunk_text(
                 boundary = ends[unit]
                 if boundary <= start:
                     break
-                suffix_size = count_tokens(text[boundary:end].strip())
-                if count_tokens(text[boundary : ends[next_unit]].strip()) <= chunk_size:
+                approx_suf = span_tokens(boundary, end)
+                if exact_fits(boundary, ends[next_unit]):
                     candidates.append(boundary)
-                if suffix_size >= overlap:
+                if approx_suf >= overlap + 4 or (
+                    approx_suf >= overlap - 4 and exact_tokens(boundary, end) >= overlap
+                ):
                     break
-        start = min(
-            candidates,
-            key=lambda pos: abs(count_tokens(text[pos:end].strip()) - overlap),
-        )
+        if len(candidates) == 1:
+            start = candidates[0]
+        else:
+            best_est = min(abs(span_tokens(pos, end) - overlap) for pos in candidates)
+            near = [
+                pos for pos in candidates if abs(span_tokens(pos, end) - overlap) <= best_est + 4
+            ]
+            start = min(near, key=lambda pos: abs(exact_tokens(pos, end) - overlap))
     return chunks
 
 

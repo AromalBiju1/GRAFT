@@ -24,21 +24,30 @@ object wrapping one under ``text`` / ``summary`` / ``content``).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from indexing.config import (
     COLLAPSE_THRESHOLD,
     DEFAULT_CLUSTER_METHOD,
+    DEFAULT_MAX_CLUSTER_SIZE,
     DEFAULT_MAX_SUMMARY_TOKENS,
     DEFAULT_MIN_CLUSTER_SIZE,
+    DEFAULT_PCA_COMPONENTS,
+    DEFAULT_PCA_DIM_THRESHOLD,
     DEFAULT_RANDOM_STATE,
+    DEFAULT_SUMMARY_CONCURRENCY,
     MAX_TREE_DEPTH,
+    SUMMARY_PROMPT_VERSION,
 )
 from indexing.prompts import SUMMARIZATION_PROMPT
 from indexing.tree_node import TreeNode
 
-_VALID_METHODS = ("gmm", "kmeans", "umap_gmm")
+_VALID_METHODS = ("gmm", "kmeans", "minibatch_kmeans", "umap_gmm")
 
 
 class RecursiveSummarizer:
@@ -52,6 +61,10 @@ class RecursiveSummarizer:
         cluster_method: str = DEFAULT_CLUSTER_METHOD,
         random_state: int = DEFAULT_RANDOM_STATE,
         node_id_prefix: str = "summary",
+        *,
+        max_cluster_size: int | None = None,
+        summary_concurrency: int = DEFAULT_SUMMARY_CONCURRENCY,
+        cache_summaries: bool = True,
     ) -> None:
         """Create a summarizer.
 
@@ -108,8 +121,27 @@ class RecursiveSummarizer:
         self.random_state = random_state
         if not isinstance(node_id_prefix, str) or not node_id_prefix.strip():
             raise ValueError("node_id_prefix must be a non-empty string")
+        resolved_max_cluster = (
+            max(DEFAULT_MAX_CLUSTER_SIZE, min_cluster_size * 2)
+            if max_cluster_size is None
+            else max_cluster_size
+        )
+        if not isinstance(resolved_max_cluster, int) or isinstance(resolved_max_cluster, bool):
+            raise TypeError("max_cluster_size must be an integer")
+        if resolved_max_cluster < min_cluster_size:
+            raise ValueError("max_cluster_size must be >= min_cluster_size")
+        if not isinstance(summary_concurrency, int) or isinstance(summary_concurrency, bool):
+            raise TypeError("summary_concurrency must be an integer")
+        if summary_concurrency < 1:
+            raise ValueError("summary_concurrency must be >= 1")
+
         self.node_id_prefix = node_id_prefix
+        self.max_cluster_size = resolved_max_cluster
+        self.summary_concurrency = summary_concurrency
+        self.cache_summaries = cache_summaries
         self._node_counter = 0
+        self._summary_cache: dict[str, str] = {}
+        self._cache_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Public API (spec interface)
@@ -147,10 +179,43 @@ class RecursiveSummarizer:
                     f"child_nodes must contain TreeNode objects, got {type(child).__name__}"
                 )
 
+        summary_text = self._summarize_cluster_text(child_nodes)
+        return self._build_summary_node(child_nodes, summary_text, level=level)
+
+    def _summary_cache_key(self, child_nodes: list[TreeNode]) -> str:
+        model_id = str(getattr(self.llm_client, "model", "") or "")
+        payload = json.dumps(
+            {
+                "v": SUMMARY_PROMPT_VERSION,
+                "model": model_id,
+                "children": [c.text for c in child_nodes],
+            },
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _summarize_cluster_text(self, child_nodes: list[TreeNode]) -> str:
+        if self.cache_summaries:
+            key = self._summary_cache_key(child_nodes)
+            with self._cache_lock:
+                cached = self._summary_cache.get(key)
+            if cached is not None:
+                return cached
+        else:
+            key = ""
+
         concatenated = "\n\n".join(child.text for child in child_nodes)
         prompt = SUMMARIZATION_PROMPT.format(concatenated_texts=concatenated)
         summary_text = self._call_llm(prompt)
 
+        if self.cache_summaries:
+            with self._cache_lock:
+                self._summary_cache[key] = summary_text
+        return summary_text
+
+    def _build_summary_node(
+        self, child_nodes: list[TreeNode], summary_text: str, *, level: int
+    ) -> TreeNode:
         node_id = self._next_node_id(level)
         document_id = self._infer_document_id(child_nodes)
         embedding = self._mean_embedding(child_nodes)
@@ -213,9 +278,16 @@ class RecursiveSummarizer:
             if guard > MAX_TREE_DEPTH:
                 break
             clusters = self._cluster_nodes(current)
+            if self.summary_concurrency > 1 and len(clusters) > 1:
+                with ThreadPoolExecutor(
+                    max_workers=min(self.summary_concurrency, len(clusters))
+                ) as pool:
+                    summary_texts = list(pool.map(self._summarize_cluster_text, clusters))
+            else:
+                summary_texts = [self._summarize_cluster_text(cluster) for cluster in clusters]
             next_layer: list[TreeNode] = []
-            for cluster in clusters:
-                summary = self.summarize_cluster(cluster, level=level + 1)
+            for cluster, summary_text in zip(clusters, summary_texts, strict=True):
+                summary = self._build_summary_node(cluster, summary_text, level=level + 1)
                 next_layer.append(summary)
                 all_nodes.append(summary)
             current = next_layer
@@ -344,33 +416,65 @@ class RecursiveSummarizer:
         try:
             if self.cluster_method == "kmeans":
                 labels = self._kmeans_labels(matrix, n_clusters)
+            elif self.cluster_method == "minibatch_kmeans":
+                labels = self._minibatch_kmeans_labels(matrix, n_clusters)
             elif self.cluster_method == "umap_gmm":
                 labels = self._umap_gmm_labels(matrix, n_clusters)
             else:
                 labels = self._gmm_labels(matrix, n_clusters)
         except Exception:
-            return self._sequential_clusters(nodes)
+            return self._split_oversized_clusters(self._sequential_clusters(nodes))
         groups: dict[int, list[TreeNode]] = {}
         for node, label in zip(nodes, labels, strict=False):
             groups.setdefault(int(label), []).append(node)
         clusters = [groups[key] for key in sorted(groups)]
         # Merge degenerate singletons produced by GMM edge cases back into
-        # the largest cluster to respect min_cluster_size intent.
+        # a compact cluster first, avoiding runaway cluster growth.
         singletons = [c for c in clusters if len(c) < 2]
         if singletons and len(clusters) > 1:
             bulky = [c for c in clusters if len(c) >= 2]
             if bulky:
-                largest = max(bulky, key=len)
+                under_cap = [c for c in bulky if len(c) < self.max_cluster_size]
+                target = min(under_cap, key=len) if under_cap else min(bulky, key=len)
                 for singleton in singletons:
-                    if singleton is not largest:
-                        largest.extend(singleton)
-                clusters = [c for c in clusters if len(c) >= 2 or c is largest]
-                # Rebuild in case largest absorbed everything.
+                    if singleton is not target:
+                        target.extend(singleton)
+                clusters = [c for c in clusters if len(c) >= 2 or c is target]
+                # Rebuild in case target absorbed everything.
                 if len(clusters) == 1 and sum(len(c) for c in clusters) != len(nodes):
-                    return self._sequential_clusters(nodes)
+                    return self._split_oversized_clusters(self._sequential_clusters(nodes))
         if sum(len(c) for c in clusters) != len(nodes) or not clusters:
-            return self._sequential_clusters(nodes)
-        return clusters
+            return self._split_oversized_clusters(self._sequential_clusters(nodes))
+        return self._split_oversized_clusters(clusters)
+
+    def _split_oversized_clusters(self, clusters: list[list[TreeNode]]) -> list[list[TreeNode]]:
+        """Split any cluster exceeding ``max_cluster_size`` into balanced sub-clusters."""
+        out: list[list[TreeNode]] = []
+        for cluster in clusters:
+            if len(cluster) <= self.max_cluster_size:
+                out.append(cluster)
+                continue
+            out.extend(self._split_single_cluster(cluster))
+        return out
+
+    def _split_single_cluster(self, cluster: list[TreeNode]) -> list[list[TreeNode]]:
+        n = len(cluster)
+        k = math.ceil(n / self.max_cluster_size)
+        matrix = self._embeddings_matrix(cluster)
+        if matrix is not None and self._distinct_rows(matrix) >= k:
+            try:
+                labels = self._minibatch_kmeans_labels(matrix, k)
+                groups: dict[int, list[TreeNode]] = {}
+                for node, label in zip(cluster, labels, strict=False):
+                    groups.setdefault(int(label), []).append(node)
+                sub = [groups[key] for key in sorted(groups)]
+                if len(sub) > 1 and all(len(part) <= self.max_cluster_size for part in sub):
+                    return sub
+            except Exception:
+                pass
+        # Balanced sequential fallback when semantic split is skewed or unavailable.
+        step = math.ceil(n / k)
+        return [cluster[i : i + step] for i in range(0, n, step)]
 
     def _sequential_clusters(self, nodes: list[TreeNode]) -> list[list[TreeNode]]:
         size = max(2, self.min_cluster_size)
@@ -418,16 +522,35 @@ class RecursiveSummarizer:
             return 0
         return int(np.unique(matrix, axis=0).shape[0])
 
+    def _reduce_embeddings(self, matrix: Any) -> Any:
+        """Apply PCA reduction when embeddings exceed ``DEFAULT_PCA_DIM_THRESHOLD``."""
+        n_samples, dim = matrix.shape
+        if dim <= DEFAULT_PCA_DIM_THRESHOLD or n_samples <= 4:
+            return matrix
+        n_components = min(DEFAULT_PCA_COMPONENTS, n_samples - 1, dim)
+        if n_components < 2 or n_components >= dim:
+            return matrix
+        try:
+            from sklearn.decomposition import PCA
+
+            return PCA(n_components=n_components, random_state=self.random_state).fit_transform(
+                matrix
+            )
+        except Exception:
+            return matrix
+
     def _gmm_labels(self, matrix: Any, n_clusters: int) -> list[int]:
         from sklearn.mixture import GaussianMixture
 
+        reduced = self._reduce_embeddings(matrix)
         model = GaussianMixture(
             n_components=n_clusters,
             covariance_type="diag",
             random_state=self.random_state,
-            n_init=3,
+            n_init=1 if n_clusters > 20 else 3,
+            reg_covar=1e-4,
         )
-        labels = model.fit_predict(matrix)
+        labels = model.fit_predict(reduced)
         return [int(v) for v in labels]
 
     def _kmeans_labels(self, matrix: Any, n_clusters: int) -> list[int]:
@@ -437,6 +560,17 @@ class RecursiveSummarizer:
             n_clusters=n_clusters,
             random_state=self.random_state,
             n_init=10,
+        )
+        labels = model.fit_predict(matrix)
+        return [int(v) for v in labels]
+
+    def _minibatch_kmeans_labels(self, matrix: Any, n_clusters: int) -> list[int]:
+        from sklearn.cluster import MiniBatchKMeans
+
+        model = MiniBatchKMeans(
+            n_clusters=n_clusters,
+            random_state=self.random_state,
+            n_init="auto",
         )
         labels = model.fit_predict(matrix)
         return [int(v) for v in labels]
