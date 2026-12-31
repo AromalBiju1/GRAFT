@@ -8,7 +8,7 @@ router's simple/moderate/complex split look like it changed nothing.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -552,6 +552,298 @@ class TestHybridIndexOptimizations:
                 n_results=2,
             )
             assert any(h["chunk_id"] == "c_other" for h in hits)
+        finally:
+            clear_hybrid_index_cache()
+            ChromaVectorStore.reset_shared_cache()
+
+    def test_store_close_does_not_invalidate_hybrid_index(self, collection: Path) -> None:
+        from retrieval import clear_hybrid_index_cache, get_hybrid_index
+        from vector_store import ChromaVectorStore
+
+        clear_hybrid_index_cache()
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path,
+            collection_name=settings.chroma_collection + "_stub_16",
+        )
+        try:
+            idx_before = get_hybrid_index(store)
+            ro_store = ChromaVectorStore(
+                persist_path=settings.chroma_path,
+                collection_name=settings.chroma_collection + "_stub_16",
+            )
+            _ = ro_store.list_document_ids()
+            ro_store.close()
+
+            idx_after = get_hybrid_index(store)
+            assert idx_after is idx_before
+        finally:
+            clear_hybrid_index_cache()
+            ChromaVectorStore.reset_shared_cache()
+
+    def test_modifying_middle_chunk_invalidates_subwindows_and_npz_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from retrieval import clear_hybrid_index_cache, get_hybrid_index
+        from vector_store import ChromaVectorStore
+
+        monkeypatch.setattr(settings, "embedding_provider", "stub")
+        monkeypatch.setattr(settings, "chroma_path", tmp_path / "chroma")
+        clear_hybrid_index_cache()
+
+        embed_calls: list[int] = []
+
+        def sub_embedder(texts: Sequence[str]) -> list[list[float]]:
+            embed_calls.append(len(texts))
+            return [embed_text(t) for t in texts]
+
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path,
+            collection_name=settings.chroma_collection + "_stub_16",
+        )
+        npz_path = tmp_path / "subwindows.npz"
+        try:
+            long_a = " ".join(f"alpha{i}" for i in range(50))
+            long_m1 = " ".join(f"middleone{i}" for i in range(50))
+            long_m2 = " ".join(f"middletwo{i}" for i in range(50))
+            long_z = " ".join(f"omega{i}" for i in range(50))
+
+            store.insert_many(
+                [
+                    {
+                        "chunk_id": "c_first",
+                        "document_id": "doc_mid",
+                        "text": long_a,
+                        "embedding": embed_text(long_a),
+                        "metadata": {"level": 0, "node_id": "c_first"},
+                    },
+                    {
+                        "chunk_id": "c_mid",
+                        "document_id": "doc_mid",
+                        "text": long_m1,
+                        "embedding": embed_text(long_m1),
+                        "metadata": {"level": 0, "node_id": "c_mid"},
+                    },
+                    {
+                        "chunk_id": "c_last",
+                        "document_id": "doc_mid",
+                        "text": long_z,
+                        "embedding": embed_text(long_z),
+                        "metadata": {"level": 0, "node_id": "c_last"},
+                    },
+                ]
+            )
+
+            idx1 = get_hybrid_index(
+                store, subwindow_embedder=sub_embedder, subwindow_cache_path=npz_path
+            )
+            assert len(embed_calls) == 1
+            assert idx1.sub_embs.shape[0] > 0
+
+            # Warm hit from .npz with unchanged middle chunk should not re-embed
+            clear_hybrid_index_cache()
+            idx_cached = get_hybrid_index(
+                store, subwindow_embedder=sub_embedder, subwindow_cache_path=npz_path
+            )
+            assert len(embed_calls) == 1
+            assert idx_cached.content_digest == idx1.content_digest
+
+            # Modify ONLY middle chunk (same len(leaf_ids) == 3, same first/last IDs)
+            store.insert(
+                "c_mid",
+                "doc_mid",
+                long_m2,
+                embed_text(long_m2),
+                {"level": 0, "node_id": "c_mid"},
+            )
+            idx2 = get_hybrid_index(
+                store, subwindow_embedder=sub_embedder, subwindow_cache_path=npz_path
+            )
+            assert idx2.content_digest != idx1.content_digest
+            assert len(embed_calls) == 2
+            # Only c_mid's windows were embedded on incremental update
+            assert embed_calls[-1] == 2
+
+            # Reloading from .npz with fresh cache uses the invalidated/rebuilt sub-windows
+            clear_hybrid_index_cache()
+            idx_reloaded = get_hybrid_index(
+                store, subwindow_embedder=sub_embedder, subwindow_cache_path=npz_path
+            )
+            assert len(embed_calls) == 2
+            assert idx_reloaded.content_digest == idx2.content_digest
+            assert idx_reloaded.sub_embs.shape == idx2.sub_embs.shape
+        finally:
+            clear_hybrid_index_cache()
+            ChromaVectorStore.reset_shared_cache()
+
+    def test_adding_one_doc_to_3972_node_store_skips_untouched_docs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import numpy as np
+
+        import retrieval.hybrid_index as hi
+        from retrieval import clear_hybrid_index_cache, get_hybrid_index
+        from vector_store import ChromaVectorStore
+
+        monkeypatch.setattr(settings, "embedding_provider", "stub")
+        monkeypatch.setattr(settings, "chroma_path", tmp_path / "chroma")
+        clear_hybrid_index_cache()
+
+        n_leaves, n_sum, dim = 3039, 933, 16
+        rng = np.random.default_rng(11)
+        embs = rng.standard_normal((n_leaves + n_sum, dim)).astype(np.float32)
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path,
+            collection_name=settings.chroma_collection + "_stub_16",
+        )
+        sub_calls: list[int] = []
+
+        def sub_embedder(texts: Sequence[str]) -> list[list[float]]:
+            sub_calls.append(len(texts))
+            return [embed_text(t) for t in texts]
+
+        try:
+            records: list[dict[str, object]] = []
+            for i in range(n_leaves):
+                records.append(
+                    {
+                        "chunk_id": f"leaf_{i}",
+                        "document_id": f"doc_{i // 50}",
+                        "text": f"corpus token_{i} background",
+                        "embedding": embs[i].tolist(),
+                        "metadata": {"level": 0, "node_id": f"leaf_{i}"},
+                    }
+                )
+            for i in range(n_sum):
+                records.append(
+                    {
+                        "chunk_id": f"sum_{i}",
+                        "document_id": f"doc_{i // 20}",
+                        "text": f"summary {i}",
+                        "embedding": embs[n_leaves + i].tolist(),
+                        "metadata": {"level": 1, "node_id": f"sum_{i}"},
+                    }
+                )
+            store.insert_many(records)
+
+            idx1 = get_hybrid_index(store, subwindow_embedder=sub_embedder)
+            assert len(idx1.leaf_ids) == n_leaves
+            assert sub_calls == [n_leaves]
+
+            # Add 1 new doc (3 leaves); untouched docs must not be re-tokenized or re-embedded
+            tok_calls: list[str] = []
+            orig_tokenize = hi._tokenize
+
+            def counting_tokenize(text: str) -> list[str]:
+                tok_calls.append(text)
+                return orig_tokenize(text)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(hi, "_tokenize", counting_tokenize)
+                store.insert_many(
+                    [
+                        {
+                            "chunk_id": f"new_l_{j}",
+                            "document_id": "new_upload_doc",
+                            "text": f"fresh upload chunk {j}",
+                            "embedding": embed_text(f"fresh upload chunk {j}"),
+                            "metadata": {"level": 0, "node_id": f"new_l_{j}"},
+                        }
+                        for j in range(3)
+                    ]
+                )
+                idx2 = get_hybrid_index(store, subwindow_embedder=sub_embedder)
+
+            assert len(idx2.leaf_ids) == n_leaves + 3
+            assert len(tok_calls) == 3
+            assert sub_calls == [n_leaves, 3]
+        finally:
+            clear_hybrid_index_cache()
+            ChromaVectorStore.reset_shared_cache()
+
+    def test_concurrent_cold_start_and_background_rebuild(
+        self, collection: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+        import time
+
+        import retrieval.hybrid_index as hi
+        from retrieval import clear_hybrid_index_cache, get_hybrid_index
+        from vector_store import ChromaVectorStore
+
+        clear_hybrid_index_cache()
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path,
+            collection_name=settings.chroma_collection + "_stub_16",
+        )
+        try:
+            build_count = 0
+            count_lock = threading.Lock()
+            orig_from_store = hi.HybridIndex.from_store
+
+            @classmethod  # type: ignore[misc]
+            def slow_from_store(
+                cls: type[hi.HybridIndex], s: ChromaVectorStore, **kw: object
+            ) -> hi.HybridIndex:
+                nonlocal build_count
+                with count_lock:
+                    build_count += 1
+                time.sleep(0.03)
+                return orig_from_store(s, **kw)  # type: ignore[arg-type]
+
+            with monkeypatch.context() as mp:
+                mp.setattr(hi.HybridIndex, "from_store", slow_from_store)
+                n_threads = 6
+                barrier = threading.Barrier(n_threads)
+                results: list[hi.HybridIndex] = []
+                res_lock = threading.Lock()
+
+                def worker() -> None:
+                    barrier.wait(timeout=5.0)
+                    idx = get_hybrid_index(store)
+                    with res_lock:
+                        results.append(idx)
+
+                threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5.0)
+
+            assert build_count == 1
+            assert len(results) == n_threads
+            assert len({id(r) for r in results}) == 1
+
+            # Copy-on-write background rebuild serves previous immutable snapshot immediately
+            idx_before = results[0]
+            gate = threading.Event()
+            orig_fetch = store.get_records_for_documents
+
+            def gated_fetch(doc_ids: set[str] | list[str], **kw: object) -> dict[str, object]:
+                gate.wait(timeout=5.0)
+                return orig_fetch(doc_ids, **kw)  # type: ignore[arg-type]
+
+            with monkeypatch.context() as mp:
+                mp.setattr(store, "get_records_for_documents", gated_fetch)
+                store.insert(
+                    "bg_leaf_1",
+                    "bg_doc",
+                    "background refresh leaf",
+                    embed_text("background refresh leaf"),
+                    {"level": 0, "node_id": "bg_leaf_1"},
+                )
+                served = get_hybrid_index(store, allow_stale_during_rebuild=True)
+                assert served is idx_before
+                gate.set()
+
+                # Wait briefly for background single-flight swap to finish
+                for _ in range(50):
+                    curr = get_hybrid_index(store, allow_stale_during_rebuild=True)
+                    if curr is not idx_before:
+                        break
+                    time.sleep(0.01)
+                swapped = get_hybrid_index(store)
+                assert swapped is not idx_before
+                assert "bg_doc" in swapped.doc_to_leaf_indices
         finally:
             clear_hybrid_index_cache()
             ChromaVectorStore.reset_shared_cache()
