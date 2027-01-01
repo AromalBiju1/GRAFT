@@ -437,3 +437,153 @@ class TestIndexEndpoint:
         )
         assert resp_json_2.status_code == 200, resp_json_2.text
         assert resp_json_2.json()["document_id"] == f"{expected_id}_2"
+
+    def test_index_replace_true_deletes_stale_nodes_leaving_one_root(self, client) -> None:
+        from config import settings
+        from embeddings import collection_name
+        from vector_store import ChromaVectorStore
+
+        big_text = (SAMPLE_TEXT + " ") * 25
+        small_text = "Short replacement document with a single concise paragraph."
+
+        r1 = client.post(
+            "/index",
+            json={"text": big_text, "document_id": "replaceable", "source": "big.md"},
+        )
+        assert r1.status_code == 200, r1.text
+        big_count = r1.json()["nodes_indexed"]
+        assert big_count > 2
+
+        r2 = client.post(
+            "/index",
+            json={
+                "text": small_text,
+                "document_id": "replaceable",
+                "source": "small.md",
+                "replace": True,
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["document_id"] == "replaceable"
+        small_count = r2.json()["nodes_indexed"]
+        assert small_count < big_count
+
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path, collection_name=collection_name()
+        )
+        records = store.get_records_for_documents(["replaceable"], include_embeddings=False)
+        assert len(records["ids"]) == small_count
+        roots = [
+            cid
+            for cid, meta in zip(records["ids"], records["metadatas"], strict=True)
+            if not (meta or {}).get("parent_id")
+        ]
+        assert len(roots) == 1
+
+    def test_multipart_index_and_pipeline_use_unified_chunk_constants(self, client) -> None:
+        import io
+
+        from docx import Document
+
+        import api.main as api_main
+        from config import settings
+        from embeddings import collection_name
+        from indexing.config import (
+            DEFAULT_CHUNK_OVERLAP,
+            DEFAULT_CHUNK_SIZE,
+            DEFAULT_MIN_CLUSTER_SIZE,
+        )
+        from indexing.pipeline import index_document, verify_tree_invariants
+        from vector_store import ChromaVectorStore
+
+        assert api_main.UPLOAD_CHUNK_SIZE_TOKENS == DEFAULT_CHUNK_SIZE
+        assert api_main.UPLOAD_CHUNK_OVERLAP_TOKENS == DEFAULT_CHUNK_OVERLAP
+        assert api_main.UPLOAD_CLUSTER_SIZE == DEFAULT_MIN_CLUSTER_SIZE
+
+        doc = Document()
+        for idx in range(40):
+            doc.add_paragraph(
+                f"Section {idx}: The transmission control protocol provides reliable ordered "
+                f"byte-stream delivery with congestion control and retransmission timers."
+            )
+        buf = io.BytesIO()
+        doc.save(buf)
+
+        r_multi = client.post(
+            "/index",
+            files={
+                "files": (
+                    "parity.docx",
+                    buf.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert r_multi.status_code == 200, r_multi.text
+        multi_id = r_multi.json()["document_ids"][0]
+
+        from pathlib import Path
+        from tempfile import NamedTemporaryFile
+
+        from indexing.ingest import parse_document
+
+        with NamedTemporaryFile(suffix=".docx", delete=False) as tf:
+            tf.write(buf.getvalue())
+            tmp_path = Path(tf.name)
+        try:
+            parsed = parse_document(tmp_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        # Index with the exact same document_id via index_document (what /api/files calls).
+        pipeline_nodes = index_document(parsed, document_id=multi_id, source="parity.docx")
+        verify_tree_invariants(pipeline_nodes)
+        pipeline_leaf_ids = sorted(n.node_id for n in pipeline_nodes if n.level == 0)
+
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path, collection_name=collection_name()
+        )
+        stored = store.get_records_for_documents([multi_id], include_embeddings=False)
+        stored_leaf_ids = sorted(
+            cid
+            for cid, meta in zip(stored["ids"], stored["metadatas"], strict=True)
+            if (meta or {}).get("level") == 0
+        )
+        assert stored_leaf_ids == pipeline_leaf_ids
+        assert len(stored["ids"]) == r_multi.json()["tree_stats"]["total_nodes"]
+
+    def test_verify_tree_invariants_rejects_multiple_roots_and_orphans(self) -> None:
+        from indexing.pipeline import verify_tree_invariants
+        from indexing.tree_node import TreeNode
+
+        bad_roots = [
+            TreeNode(node_id="r1", text="r1", level=1, metadata={"document_id": "d1"}),
+            TreeNode(node_id="r2", text="r2", level=1, metadata={"document_id": "d1"}),
+        ]
+        with pytest.raises(ValueError, match="root"):
+            verify_tree_invariants(bad_roots)
+
+        bad_orphan = [
+            TreeNode(
+                node_id="l1",
+                text="l1",
+                level=0,
+                parent_id="missing_parent",
+                metadata={"document_id": "d1"},
+            ),
+            TreeNode(node_id="r1", text="r1", level=1, metadata={"document_id": "d1"}),
+        ]
+        with pytest.raises(ValueError, match="parent"):
+            verify_tree_invariants(bad_orphan)
+
+        bad_child = [
+            TreeNode(
+                node_id="r1",
+                text="r1",
+                level=1,
+                child_ids=["missing_child"],
+                metadata={"document_id": "d1"},
+            ),
+        ]
+        with pytest.raises(ValueError, match="child"):
+            verify_tree_invariants(bad_child)

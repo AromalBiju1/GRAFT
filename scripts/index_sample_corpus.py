@@ -19,7 +19,7 @@ def main() -> int:
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
     from indexing.ingest import parse_document
-    from indexing.pipeline import index_document
+    from indexing.pipeline import index_document, verify_tree_invariants
 
     files = sorted(
         p for p in SAMPLE_DIR.iterdir() if p.suffix.lower() in ALLOWED and p.name != "sample.docx"
@@ -30,9 +30,10 @@ def main() -> int:
     for path in files:
         print(f"Indexing {path.name} ...", flush=True)
         text = parse_document(path)
-        nodes = index_document(text, document_id=path.stem, source=path.name)
+        nodes = index_document(text, document_id=path.stem, source=path.name, replace=True)
+        verify_tree_invariants(nodes)
         leaves = sum(1 for node in nodes if node.level == 0)
-        print(f"  {len(nodes)} nodes ({leaves} leaves)", flush=True)
+        print(f"  {len(nodes)} nodes ({leaves} leaves, roots=1)", flush=True)
     print(f"Indexed {len(files)} documents.")
     return 0
 

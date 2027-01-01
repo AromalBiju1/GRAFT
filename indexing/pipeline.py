@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -37,9 +37,47 @@ __all__ = [
     "index_document",
     "main",
     "persist_tree_nodes",
+    "verify_tree_invariants",
 ]
 
 logger = logging.getLogger(__name__)
+
+
+def verify_tree_invariants(nodes: Sequence[TreeNode]) -> None:
+    """Validate single-root and parent/child referential integrity per document tree."""
+    if not nodes:
+        return
+    by_doc: dict[str, list[TreeNode]] = {}
+    for node in nodes:
+        doc_id = str((node.metadata or {}).get("document_id") or "__default__")
+        by_doc.setdefault(doc_id, []).append(node)
+
+    for doc_id, doc_nodes in by_doc.items():
+        node_ids: set[str] = set()
+        for node in doc_nodes:
+            if node.node_id in node_ids:
+                raise ValueError(f"Duplicate node_id {node.node_id!r} in document {doc_id!r}")
+            node_ids.add(node.node_id)
+
+        roots = [n for n in doc_nodes if not n.parent_id]
+        if len(roots) != 1:
+            root_ids = [n.node_id for n in roots]
+            raise ValueError(
+                f"Expected exactly 1 root for document {doc_id!r}, found {len(roots)}: {root_ids}"
+            )
+
+        for node in doc_nodes:
+            if node.parent_id and node.parent_id not in node_ids:
+                raise ValueError(
+                    f"Orphan parent_id {node.parent_id!r} on node {node.node_id!r} "
+                    f"in document {doc_id!r}"
+                )
+            for child_id in node.child_ids:
+                if child_id not in node_ids:
+                    raise ValueError(
+                        f"Orphan child_id {child_id!r} on node {node.node_id!r} "
+                        f"in document {doc_id!r}"
+                    )
 
 
 def index_document(
@@ -54,6 +92,7 @@ def index_document(
     collection_name: str | None = None,
     embedding_fn: Callable[[str], Any] | None = None,
     llm_client: Any | None = None,
+    replace: bool = True,
 ) -> list[TreeNode]:
     """Chunk, build the tree, embed nodes, and persist to Chroma.
 
@@ -71,6 +110,8 @@ def index_document(
             name from :func:`embeddings.collection_name`.
         embedding_fn: override the embedder (tests, custom models).
         llm_client: override the summariser.
+        replace: when ``True`` (default), delete stale nodes for
+            *document_id* before persisting so re-indexes leave zero orphans.
 
     Returns:
         The created tree nodes, leaves at level 0 and a single root on top.
@@ -85,10 +126,12 @@ def index_document(
         embedding_fn=embedding_fn or embed_text,
         llm_client=llm_client,
     )
+    verify_tree_invariants(nodes)
     persist_tree_nodes(
         nodes,
         persist_path=persist_path,
         collection_name=collection_name,
+        replace=replace,
     )
     return nodes
 
@@ -99,6 +142,7 @@ def persist_tree_nodes(
     persist_path: Path | str | None = None,
     collection_name: str | None = None,
     persist_leaves: bool = True,
+    replace: bool = False,
 ) -> None:
     """Upsert *nodes* into the configured Chroma collection (and leaves-only companion).
 
@@ -124,21 +168,31 @@ def persist_tree_nodes(
         persist_path=resolved_path,
         collection_name=target_collection,
     )
-    _persist(nodes, store)
+    _persist(nodes, store, replace=replace)
 
     if persist_leaves:
         leaf_nodes = [n for n in nodes if n.is_leaf]
+        leaf_col = (
+            f"{collection_name}_leaves" if collection_name is not None else leaf_collection_name()
+        )
         if leaf_nodes:
-            leaf_col = (
-                f"{collection_name}_leaves"
-                if collection_name is not None
-                else leaf_collection_name()
-            )
             leaf_store = ChromaVectorStore.shared(
                 persist_path=resolved_path,
                 collection_name=leaf_col,
             )
-            _persist(leaf_nodes, leaf_store)
+            _persist(leaf_nodes, leaf_store, replace=replace)
+        elif replace and nodes:
+            leaf_store = ChromaVectorStore.shared(
+                persist_path=resolved_path,
+                collection_name=leaf_col,
+            )
+            doc_ids = {
+                str((n.metadata or {}).get("document_id") or "")
+                for n in nodes
+                if (n.metadata or {}).get("document_id")
+            }
+            for doc_id in sorted(doc_ids):
+                leaf_store.delete_by_document_id(doc_id)
 
 
 def existing_document_ids(

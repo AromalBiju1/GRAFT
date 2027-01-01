@@ -516,6 +516,17 @@ class ChromaVectorStore:
             document_ids={str(p[3]["document_id"]) for p in prepared},
         )
 
+    def delete_by_document_id(self, document_id: str) -> None:
+        """Delete every stored node belonging to *document_id* and invalidate caches."""
+        source_document_id = self._validate_identifier(document_id, "document_id")
+        where_clause: Where = cast("Where", {"document_id": source_document_id})
+        self._run_chroma(lambda col: col.delete(where=where_clause))
+        _bump_store_version(
+            self.persist_path,
+            self.collection_name,
+            document_ids={source_document_id},
+        )
+
     def _prepare_record(
         self,
         chunk_id: str,

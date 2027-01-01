@@ -146,6 +146,57 @@ class TreePersistenceTests(unittest.TestCase):
         self.assertEqual(result["metadata"]["node_type"], "leaf")
         self.assertEqual(result["metadata"]["level"], 1)
 
+    def test_replace_deletes_stale_nodes_for_document_id(self) -> None:
+        old_nodes = self.make_tree() + [
+            TreeNode(
+                node_id="stale_root_l2",
+                text="Old L2 root",
+                level=2,
+                embedding=[0.7, 0.3],
+                child_ids=["summary"],
+                metadata={"document_id": "doc_001"},
+            ),
+            TreeNode(
+                node_id="other_doc_leaf",
+                text="Other doc",
+                level=0,
+                embedding=[0.0, 1.0],
+                metadata={"document_id": "doc_other"},
+            ),
+        ]
+        persist_tree_nodes(old_nodes, self.store)
+
+        new_nodes = [
+            TreeNode(
+                node_id="leaf_1",
+                text="Updated leaf 1",
+                level=0,
+                embedding=[1.0, 0.0],
+                parent_id="new_root",
+                metadata={"document_id": "doc_001"},
+            ),
+            TreeNode(
+                node_id="new_root",
+                text="Updated root",
+                level=1,
+                embedding=[0.95, 0.05],
+                child_ids=["leaf_1"],
+                metadata={"document_id": "doc_001"},
+            ),
+        ]
+        persist_tree_nodes(new_nodes, self.store, replace=True)
+
+        doc1_results = self.store.query(
+            [1.0, 0.0], n_results=10, filters={"document_id": "doc_001"}
+        )
+        self.assertEqual({r["chunk_id"] for r in doc1_results}, {"leaf_1", "new_root"})
+        roots = [r for r in doc1_results if not r["metadata"].get("parent_id")]
+        self.assertEqual(len(roots), 1)
+        other_results = self.store.query(
+            [0.0, 1.0], n_results=10, filters={"document_id": "doc_other"}
+        )
+        self.assertEqual([r["chunk_id"] for r in other_results], ["other_doc_leaf"])
+
 
 class TreePersistenceValidationTests(unittest.TestCase):
     def test_missing_embedding_raises_with_node_id(self) -> None:
