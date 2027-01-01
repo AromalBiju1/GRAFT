@@ -144,6 +144,18 @@ def _warmup() -> None:
             persist_path=settings.chroma_path, collection_name=collection_name()
         )
         _ = store.query(warmup_embedding, 1, {"level": 0})
+        if getattr(settings, "warmup_nli", False):
+            from modules.contradiction_detection import warmup_nli
+
+            nli_t0 = time.perf_counter()
+            nli_ok = warmup_nli()
+            nli_ms = round((time.perf_counter() - nli_t0) * 1000.0, 2)
+            app.state.nli_warmed = nli_ok
+            app.state.nli_warmup_ms = nli_ms
+            logger.info("NLI warmup done in %.0f ms (warmed=%s)", nli_ms, nli_ok)
+        else:
+            app.state.nli_warmed = False
+            app.state.nli_warmup_ms = None
     except Exception as exc:  # pragma: no cover - startup must not hard-fail
         logger.warning("Warmup failed (%s: %s); serving anyway.", type(exc).__name__, exc)
     else:
@@ -283,6 +295,8 @@ def health(request: Request) -> HealthResponse:
         llm_used=llm_in_use,
         llm_provider=llm_provider,
         max_upload_mb=effective_max_upload_mb(),
+        nli_warmed=bool(getattr(request.app.state, "nli_warmed", False)),
+        nli_warmup_ms=getattr(request.app.state, "nli_warmup_ms", None),
     )
 
 

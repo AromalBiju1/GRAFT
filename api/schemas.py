@@ -51,6 +51,8 @@ class HealthResponse(BaseModel):
     llm_used: bool = Field(default=False, deprecated=True)
     llm_provider: str | None = None
     max_upload_mb: int = 100
+    nli_warmed: bool = False
+    nli_warmup_ms: float | None = None
 
 
 class ErrorResponse(BaseModel):
