@@ -97,6 +97,22 @@ class Settings(BaseSettings):
     #: model every time.
     warmup_on_startup: bool = True
 
+    # NLI contradiction verification
+    enable_nli: bool = True
+    nli_model: str = "microsoft/deberta-v3-mnli"
+    nli_batch_size: int = 16
+    nli_use_onnx: bool = False
+    warmup_nli: bool = False
+
+    # Cascade-gated cross-encoder reranking
+    enable_reranker: bool = False
+    reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    reranker_max_length: int = 256
+    reranker_top_n_moderate: int = 10
+    reranker_top_n_complex: int = 16
+    reranker_cascade_margin: float = 0.08
+    reranker_use_onnx: bool = False
+
     router_use_trained: bool = False
     router_model_path: Path | None = None
 

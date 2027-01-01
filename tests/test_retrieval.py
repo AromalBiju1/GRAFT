@@ -847,3 +847,317 @@ class TestHybridIndexOptimizations:
         finally:
             clear_hybrid_index_cache()
             ChromaVectorStore.reset_shared_cache()
+
+
+class TestIssue115BatchMultiHopAndReranker:
+    def test_score_leaves_batch_matches_single_scores(self, collection: Path) -> None:
+        import numpy as np
+
+        from retrieval import clear_hybrid_index_cache, get_hybrid_index
+        from retrieval.hybrid_index import normalize_query_vec
+        from vector_store import ChromaVectorStore
+
+        clear_hybrid_index_cache()
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path,
+            collection_name=settings.chroma_collection + "_stub_16",
+        )
+        try:
+            idx = get_hybrid_index(store)
+            q1 = normalize_query_vec(embed_text("reliable ordered delivery"))
+            q2 = normalize_query_vec(embed_text("ports unsigned integers"))
+            q_batch = np.vstack([q1, q2])
+
+            rows_b, scores_b = idx.score_leaves_batch(q_batch)
+            rows_1, s1 = idx.score_leaves(q1, use_subwindows=False)
+            rows_2, s2 = idx.score_leaves(q2, use_subwindows=False)
+
+            assert np.array_equal(rows_b, rows_1)
+            assert np.array_equal(rows_b, rows_2)
+            assert scores_b.shape == (2, rows_b.size)
+            assert np.allclose(scores_b[0], s1, atol=1e-5)
+            assert np.allclose(scores_b[1], s2, atol=1e-5)
+        finally:
+            clear_hybrid_index_cache()
+            ChromaVectorStore.reset_shared_cache()
+
+    def test_multi_hop_batches_embeddings_in_single_embed_texts_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from retrieval import clear_hybrid_index_cache, retrieve_adaptive
+        from vector_store import ChromaVectorStore
+
+        monkeypatch.setattr(settings, "embedding_provider", "stub")
+        monkeypatch.setattr(settings, "chroma_path", tmp_path / "chroma")
+        clear_hybrid_index_cache()
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path,
+            collection_name=settings.chroma_collection + "_stub_16",
+        )
+        try:
+            store.insert_many(
+                [
+                    {
+                        "chunk_id": "c_793",
+                        "document_id": "rfc793",
+                        "text": "RFC 793 defines TCP published in September 1981.",
+                        "embedding": embed_text("RFC 793 defines TCP published in September 1981."),
+                        "metadata": {"level": 0, "node_id": "c_793"},
+                    },
+                    {
+                        "chunk_id": "c_9293",
+                        "document_id": "rfc9293",
+                        "text": "RFC 9293 obsoletes RFC 793 published in August 2022.",
+                        "embedding": embed_text(
+                            "RFC 9293 obsoletes RFC 793 published in August 2022."
+                        ),
+                        "metadata": {"level": 0, "node_id": "c_9293"},
+                    },
+                ]
+            )
+
+            single_calls: list[str] = []
+            batch_calls: list[list[str]] = []
+
+            def spy_embed(text: str) -> list[float]:
+                single_calls.append(text)
+                return embed_text(text)
+
+            def spy_embed_texts(texts: list[str]) -> list[list[float]]:
+                batch_calls.append(list(texts))
+                return [embed_text(t) for t in texts]
+
+            spy_embed.embed_texts = spy_embed_texts  # type: ignore[attr-defined]
+
+            query = "Compare RFC 793 and RFC 9293 publication dates"
+            hits = retrieve_adaptive(
+                query,
+                embed_text(query),
+                retrieval_depth=2,
+                activated_modules=["fact_lookup", "multi_hop"],
+                n_results=2,
+                embedder=spy_embed,
+            )
+            assert hits
+            assert single_calls == []
+            assert len(batch_calls) == 1
+            assert len(batch_calls[0]) >= 2
+        finally:
+            clear_hybrid_index_cache()
+            ChromaVectorStore.reset_shared_cache()
+
+    def test_multi_hop_skips_when_primary_hits_satisfy_all_targets(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from retrieval import clear_hybrid_index_cache, retrieve_adaptive
+        from vector_store import ChromaVectorStore
+
+        monkeypatch.setattr(settings, "embedding_provider", "stub")
+        monkeypatch.setattr(settings, "chroma_path", tmp_path / "chroma")
+        clear_hybrid_index_cache()
+        store = ChromaVectorStore.shared(
+            persist_path=settings.chroma_path,
+            collection_name=settings.chroma_collection + "_stub_16",
+        )
+        try:
+            q = "Compare RFC 793 and RFC 9293 TCP dates"
+            q_emb = embed_text(q)
+            store.insert_many(
+                [
+                    {
+                        "chunk_id": f"{did}_{i}",
+                        "document_id": did,
+                        "text": f"{did.upper()} TCP specification detail {i}",
+                        "embedding": list(q_emb),
+                        "metadata": {"level": 0, "node_id": f"{did}_{i}"},
+                    }
+                    for did in ("rfc793", "rfc9293")
+                    for i in range(2)
+                ]
+            )
+
+            batch_calls: list[list[str]] = []
+
+            def spy_embed(text: str) -> list[float]:
+                raise AssertionError(f"unexpected single embedder call: {text}")
+
+            def spy_embed_texts(texts: list[str]) -> list[list[float]]:
+                batch_calls.append(list(texts))
+                return [embed_text(t) for t in texts]
+
+            spy_embed.embed_texts = spy_embed_texts  # type: ignore[attr-defined]
+            trace: dict[str, object] = {}
+            hits = retrieve_adaptive(
+                q,
+                q_emb,
+                retrieval_depth=2,
+                activated_modules=["fact_lookup", "multi_hop"],
+                n_results=4,
+                embedder=spy_embed,
+                trace=trace,
+            )
+            assert len(hits) == 4
+            assert batch_calls == []
+            assert trace.get("multi_hop_skipped") is True
+        finally:
+            clear_hybrid_index_cache()
+            ChromaVectorStore.reset_shared_cache()
+
+    def test_reranker_cascade_skips_when_margin_clear_and_targets_covered(self) -> None:
+        from retrieval.reranker import rerank_candidates
+
+        class SpyReranker:
+            backend = "spy"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def score_pairs(self, pairs: list[tuple[str, str]]) -> list[float]:
+                self.calls += 1
+                return [float(i) for i in range(len(pairs))]
+
+        spy = SpyReranker()
+        cands = [
+            {
+                "chunk_id": "a",
+                "text": "doc A hit",
+                "score": 0.90,
+                "metadata": {"document_id": "d1"},
+            },
+            {
+                "chunk_id": "b",
+                "text": "doc B hit",
+                "score": 0.65,
+                "metadata": {"document_id": "d2"},
+            },
+            {
+                "chunk_id": "c",
+                "text": "doc C hit",
+                "score": 0.40,
+                "metadata": {"document_id": "d3"},
+            },
+        ]
+        trace: dict[str, object] = {}
+        out = rerank_candidates(
+            "query",
+            cands,
+            top_k=2,
+            targets=("d1", "d2"),
+            margin=0.08,
+            reranker=spy,
+            trace=trace,
+        )
+        assert spy.calls == 0
+        assert [h["chunk_id"] for h in out] == ["a", "b"]
+        assert trace["reranker_skipped"] is True
+        assert trace["reranker_skip_count"] == 1
+        assert trace["reranker_candidates_scored"] == 0
+
+    def test_reranker_runs_when_margin_tight_or_target_missing(self) -> None:
+        from retrieval.reranker import rerank_candidates
+
+        class SpyReranker:
+            backend = "spy"
+
+            def __init__(self) -> None:
+                self.seen_lens: list[int] = []
+
+            def score_pairs(self, pairs: list[tuple[str, str]]) -> list[float]:
+                self.seen_lens.append(len(pairs))
+                return [1.0 if "winner" in txt else 0.0 for _, txt in pairs]
+
+        spy = SpyReranker()
+        # Tight margin triggers reranking.
+        tight = [
+            {"chunk_id": "a", "text": "loser", "score": 0.72, "metadata": {"document_id": "d1"}},
+            {"chunk_id": "b", "text": "winner", "score": 0.70, "metadata": {"document_id": "d2"}},
+        ]
+        trace1: dict[str, object] = {}
+        out1 = rerank_candidates("query", tight, top_k=2, margin=0.08, reranker=spy, trace=trace1)
+        assert len(spy.seen_lens) == 1
+        assert trace1["reranker_skipped"] is False
+        assert trace1["reranker_skip_count"] == 0
+        assert trace1["reranker_candidates_scored"] == 2
+        assert out1[0]["chunk_id"] == "b"
+
+        # Clear margin but missing target doc in top_k still triggers reranking.
+        missing_target = [
+            {"chunk_id": "a", "text": "first", "score": 0.92, "metadata": {"document_id": "d1"}},
+            {"chunk_id": "b", "text": "second", "score": 0.60, "metadata": {"document_id": "d1"}},
+            {"chunk_id": "c", "text": "winner", "score": 0.50, "metadata": {"document_id": "d2"}},
+        ]
+        trace2: dict[str, object] = {}
+        _ = rerank_candidates(
+            "query",
+            missing_target,
+            top_k=2,
+            targets=("d1", "d2"),
+            margin=0.08,
+            reranker=spy,
+            trace=trace2,
+        )
+        assert len(spy.seen_lens) == 2
+        assert trace2["reranker_skipped"] is False
+
+    def test_reranker_caps_candidates_by_complexity(self) -> None:
+        from retrieval.reranker import rerank_candidates
+
+        class SpyReranker:
+            backend = "spy"
+
+            def __init__(self) -> None:
+                self.seen_lens: list[int] = []
+
+            def score_pairs(self, pairs: list[tuple[str, str]]) -> list[float]:
+                self.seen_lens.append(len(pairs))
+                return [0.5] * len(pairs)
+
+        spy = SpyReranker()
+        cands = [
+            {
+                "chunk_id": f"c{i}",
+                "text": f"passage {i}",
+                "score": 0.5,
+                "metadata": {"document_id": "d1"},
+            }
+            for i in range(20)
+        ]
+        _ = rerank_candidates("q", cands, top_k=5, complexity="moderate", reranker=spy)
+        _ = rerank_candidates("q", cands, top_k=5, complexity="complex", reranker=spy)
+        assert spy.seen_lens == [10, 16]
+
+    def test_retrieve_adaptive_records_reranker_trace(
+        self, collection: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from retrieval import clear_hybrid_index_cache, retrieve_adaptive
+        from vector_store import ChromaVectorStore
+
+        class SpyReranker:
+            backend = "spy"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def score_pairs(self, pairs: list[tuple[str, str]]) -> list[float]:
+                self.calls += 1
+                return [0.5] * len(pairs)
+
+        monkeypatch.setattr(settings, "enable_reranker", True)
+        clear_hybrid_index_cache()
+        try:
+            spy = SpyReranker()
+            trace: dict[str, object] = {}
+            q = "ports unsigned integers"
+            hits = retrieve_adaptive(
+                q,
+                embed_text(q),
+                retrieval_depth=1,
+                n_results=3,
+                reranker=spy,
+                trace=trace,
+            )
+            assert hits
+            assert "reranker_skip_count" in trace
+        finally:
+            clear_hybrid_index_cache()
+            ChromaVectorStore.reset_shared_cache()

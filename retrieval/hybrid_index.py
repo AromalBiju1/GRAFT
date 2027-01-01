@@ -833,6 +833,30 @@ class HybridIndex:
 
         return out_ids, leaf_scores
 
+    def score_leaves_batch(
+        self,
+        q_vecs: np.ndarray,
+        *,
+        candidate_indices: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Score a batch of pre-normalized query vectors ``(H, D)`` in one BLAS GEMM."""
+        q_mat = np.asarray(q_vecs, dtype=np.float32)
+        if q_mat.ndim != 2 or q_mat.shape[0] == 0:
+            return _EMPTY_INT32, np.empty((0, 0), dtype=np.float32)
+        n_queries = int(q_mat.shape[0])
+        if self.leaf_embs.shape[0] == 0:
+            return _EMPTY_INT32, np.empty((n_queries, 0), dtype=np.float32)
+        if candidate_indices is not None:
+            if candidate_indices.size == 0:
+                return _EMPTY_INT32, np.empty((n_queries, 0), dtype=np.float32)
+            row_ids = candidate_indices
+            scores = np.asarray(self.leaf_embs[row_ids] @ q_mat.T, dtype=np.float32).T
+            return row_ids, np.ascontiguousarray(scores)
+        n_leaves = int(self.leaf_embs.shape[0])
+        row_ids = np.arange(n_leaves, dtype=np.int32)
+        scores = np.asarray(self.leaf_embs @ q_mat.T, dtype=np.float32).T
+        return row_ids, np.ascontiguousarray(scores)
+
     def leaf_similarity_vector(
         self,
         query_embedding: Sequence[float] | np.ndarray,

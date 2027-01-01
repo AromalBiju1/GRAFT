@@ -313,3 +313,93 @@ def test_mixed_nli_and_fallback_results():
     assert result.metadata["nli_pairs"] == 2
     assert result.metadata["fallback_pairs"] == 1
     assert "NLI with heuristic fallback" in result.result["summary"]
+
+
+def test_module_sends_all_candidate_pairs_in_one_batched_call():
+    class BatchFakeClient:
+        def __init__(self) -> None:
+            self.batches: list[list[tuple[str, str]]] = []
+
+        def predict(self, premise: str, hypothesis: str):
+            raise AssertionError("serial predict must not be called when predict_batch exists")
+
+        def predict_batch(self, pairs):
+            pair_list = list(pairs)
+            self.batches.append(pair_list)
+            return [
+                {"label": "contradiction", "score": 0.92}
+                if idx == 1
+                else {"label": "neutral", "score": 0.85}
+                for idx in range(len(pair_list))
+            ]
+
+    texts = [
+        "The maximum segment size is 1460 bytes.",
+        "The maximum segment size is 1500 bytes.",
+        "The maximum segment size is 9000 bytes.",
+    ]
+    client = BatchFakeClient()
+    context = [passage(str(i), text, 0.9) for i, text in enumerate(texts)]
+    result = ContradictionDetectionModule(client)(REQUEST_ID, "conflicts?", context)
+
+    assert len(client.batches) == 1
+    assert client.batches[0] == [
+        (texts[0], texts[1]),
+        (texts[0], texts[2]),
+        (texts[1], texts[2]),
+    ]
+    assert result.metadata["nli_pairs"] == 3
+    assert result.metadata["nli_batch_calls"] == 1
+    assert isinstance(result.result, dict)
+    assert len(result.result["conflicts"]) == 1
+    assert result.result["conflicts"][0]["passage_a"]["chunk_id"] == "0"
+    assert result.result["conflicts"][0]["passage_b"]["chunk_id"] == "2"
+
+
+def test_transformers_client_predict_batch_calls_pipeline_once(monkeypatch):
+    classifier = Mock(
+        return_value=[
+            {"label": "LABEL_2", "score": 0.91},
+            {"label": "entailment", "score": 0.88},
+        ]
+    )
+    classifier.model.config.id2label = {2: "CONTRADICTION"}
+    factory = Mock(return_value=classifier)
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(pipeline=factory))
+
+    client = TransformersNLIClient()
+    preds = client.predict_batch([("p1", "h1"), ("p2", "h2")], batch_size=16)
+
+    assert preds == [
+        {"label": "contradiction", "score": 0.91},
+        {"label": "entailment", "score": 0.88},
+    ]
+    classifier.assert_called_once_with(
+        [{"text": "p1", "text_pair": "h1"}, {"text": "p2", "text_pair": "h2"}],
+        batch_size=16,
+        truncation=True,
+    )
+
+
+def test_transformers_client_predict_batch_failure_uses_heuristic(monkeypatch):
+    classifier = Mock(side_effect=RuntimeError("boom"))
+    monkeypatch.setitem(
+        sys.modules, "transformers", SimpleNamespace(pipeline=Mock(return_value=classifier))
+    )
+    result = ContradictionDetectionModule(TransformersNLIClient())(
+        REQUEST_ID,
+        "conflicts?",
+        [passage("a", AGREEING_A, 0.9), passage("b", CONTRADICTING_B, 0.9)],
+    )
+    assert isinstance(result.result, dict)
+    assert result.result["conflicts"][0]["signal"] == "negation_mismatch"
+    assert result.metadata["fallback_pairs"] == 1
+    assert result.metadata["nli_batch_calls"] == 0
+
+
+def test_warmup_nli_calls_default_client(monkeypatch):
+    client = Mock()
+    client.warmup.return_value = True
+    monkeypatch.setattr(detection, "_default_nli_client", client)
+    assert detection.warmup_nli() is True
+    client.warmup.assert_called_once_with()

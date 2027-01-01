@@ -485,6 +485,40 @@ def _score_candidate_pool(
     return pool
 
 
+def _primary_satisfies_targets(
+    ranked_hits: Sequence[Mapping[str, Any]],
+    target_docs: set[str],
+    *,
+    n_results: int,
+    min_hits_per_doc: int = 2,
+    min_score: float = 0.45,
+) -> bool:
+    """Return True when top-*n_results* already cover every target doc strongly."""
+    if not target_docs or n_results < len(target_docs) * min_hits_per_doc:
+        return False
+    counts: dict[str, int] = {}
+    for hit in ranked_hits[:n_results]:
+        did = str((hit.get("metadata") or {}).get("document_id") or "")
+        score = float(hit.get("score") or 0.0)
+        if did in target_docs and score >= min_score:
+            counts[did] = counts.get(did, 0) + 1
+    return all(counts.get(did, 0) >= min_hits_per_doc for did in target_docs)
+
+
+def _batch_embed_hop_queries(
+    embedder: Callable[[str], Sequence[float]],
+    hop_queries: Sequence[str],
+) -> np.ndarray:
+    """Embed *hop_queries* in one batch call when supported, returning normalized ``(H, D)``."""
+    batch_fn = getattr(embedder, "embed_texts", None)
+    if callable(batch_fn):
+        raw_vectors = batch_fn(list(hop_queries))
+    else:
+        raw_vectors = [embedder(q) for q in hop_queries]
+    normed = [normalize_query_vec(vec) for vec in raw_vectors]
+    return np.ascontiguousarray(np.vstack(normed), dtype=np.float32)
+
+
 def retrieve_adaptive(
     query_text: str,
     query_embedding: Sequence[float],
@@ -497,6 +531,10 @@ def retrieve_adaptive(
     persist_path: Path | str | None = None,
     collection_name: str | None = None,
     subwindow_threshold: float = 0.45,
+    use_reranker: bool | None = None,
+    complexity: str | None = None,
+    reranker: Any | None = None,
+    trace: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Query-aware retrieval backed by a versioned in-memory :class:`HybridIndex`.
 
@@ -504,8 +542,11 @@ def retrieve_adaptive(
     - Uses ``store_version`` (zero ``collection.count()`` calls on warm hits).
     - Scopes BLAS matmul via O(1) ``doc_to_leaf_indices`` lookups when filters
       or spec references target specific documents, widening only on low confidence.
+    - Batches multi-hop re-embedding via ``embedder.embed_texts`` and scores
+      shared candidate pools in one BLAS GEMM (``doc_embs @ H.T``).
     - Skips sub-window vectors on confident simple depth-0 queries and refines
       at most the top-64 candidate leaves when below *subwindow_threshold*.
+    - Supports optional cascade-gated cross-encoder reranking with trace output.
     """
     if not query_embedding:
         raise ValueError("query_embedding must be a non-empty list of floats")
@@ -571,32 +612,114 @@ def retrieve_adaptive(
     )
     global_ranked = _merge_candidates(pool, spec_refs, identifiers, keywords, doc_map)
 
+    rerank_active = (
+        bool(getattr(settings, "enable_reranker", False))
+        if use_reranker is None
+        else bool(use_reranker)
+    )
     is_multi_hop = "multi_hop" in activated_modules or depth >= 2
+    resolved_complexity = complexity or ("complex" if is_multi_hop else "moderate")
+
+    def _finalize(ranked: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not rerank_active:
+            return ranked[:n_results]
+        from retrieval.reranker import rerank_candidates
+
+        return rerank_candidates(
+            query_text,
+            ranked,
+            top_k=n_results,
+            targets=sorted(target_docs),
+            apply_diversity=is_multi_hop or len(target_docs) >= 2,
+            complexity=resolved_complexity,
+            reranker=reranker,
+            trace=trace,
+        )
+
     hops = _build_hop_queries(query_text, spec_refs, identifiers, keywords) if is_multi_hop else []
     if not hops or embedder is None:
-        return global_ranked[:n_results]
+        return _finalize(global_ranked)
+
+    if _primary_satisfies_targets(global_ranked, target_docs, n_results=n_results):
+        if trace is not None:
+            trace["multi_hop_skipped"] = True
+        return _finalize(global_ranked)
+
+    hop_queries = [h[0] for h in hops]
+    hop_matrix = _batch_embed_hop_queries(embedder, hop_queries)
+    if trace is not None:
+        trace["multi_hop_skipped"] = False
+        trace["multi_hop_queries_batched"] = len(hop_queries)
+
+    # Group hops that share the exact same candidate row slice to execute one GEMM per slice.
+    hop_cand_arrays: list[np.ndarray | None] = []
+    hop_scoped_filters: list[dict[str, Any] | None] = []
+    hop_lex_lists: list[list[str]] = []
+    slice_groups: dict[tuple[int, ...] | None, list[int]] = {}
+    for hop_idx, (_hop_q, hop_specs, hop_idents) in enumerate(hops):
+        hop_docs = {did for spec in hop_specs for did in doc_map.get(spec["raw"], set())}
+        h_filters = _scoped_filters_for_docs(filters, hop_docs)
+        hop_scoped_filters.append(h_filters)
+        hop_lex_lists.append(
+            [s["num"] for s in hop_specs if s["raw"] not in doc_map] + [i for i in hop_idents if i]
+        )
+        cand_idx = index.resolve_leaf_indices(h_filters)
+        hop_cand_arrays.append(cand_idx)
+        key = None if cand_idx is None else tuple(int(i) for i in cand_idx)
+        slice_groups.setdefault(key, []).append(hop_idx)
+
+    batched_scores: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for group_indices in slice_groups.values():
+        cand_idx = hop_cand_arrays[group_indices[0]]
+        sub_q = hop_matrix[group_indices]
+        row_ids, mat_scores = index.score_leaves_batch(sub_q, candidate_indices=cand_idx)
+        for local_i, hop_idx in enumerate(group_indices):
+            batched_scores[hop_idx] = (row_ids, mat_scores[local_i])
 
     hop_lists: list[list[dict[str, Any]]] = []
-    for hop_q, hop_specs, hop_idents in hops:
-        hop_q_vec = normalize_query_vec(embedder(hop_q))
-        hop_docs = {did for spec in hop_specs for did in doc_map.get(spec["raw"], set())}
-        hop_filters = _scoped_filters_for_docs(filters, hop_docs)
-        hop_lex = [s["num"] for s in hop_specs if s["raw"] not in doc_map] + [
-            i for i in hop_idents if i
-        ]
-        hop_pool = _score_candidate_pool(
-            index,
-            hop_q_vec,
-            depth=depth,
-            n_results=n_results,
-            filters=filters,
-            scoped_filters=hop_filters,
-            lexical_tokens=hop_lex,
-            subwindow_threshold=subwindow_threshold,
-        )
+    for hop_idx, (_hop_q, hop_specs, hop_idents) in enumerate(hops):
+        hop_q_vec = hop_matrix[hop_idx]
+        cand_idx = hop_cand_arrays[hop_idx]
+        h_filters = hop_scoped_filters[hop_idx]
+        h_lex = hop_lex_lists[hop_idx]
+        row_ids, dense_scores = batched_scores[hop_idx]
+        dense_scores = dense_scores.copy()
+
+        # Low-confidence fallback to full corpus only when caller did not pin document_id.
+        if (
+            cand_idx is not None
+            and "document_id" not in (filters or {})
+            and (dense_scores.size == 0 or float(dense_scores.max()) < 0.35)
+        ):
+            cand_idx = index.resolve_leaf_indices(filters)
+            row_ids, dense_scores = index.score_leaves(
+                hop_q_vec,
+                candidate_indices=cand_idx,
+                use_subwindows=True,
+                top_m_leaves=64,
+            )
+
+        if h_lex and dense_scores.size > 0:
+            bm25 = index.bm25_scores(h_lex, candidate_indices=cand_idx)
+            max_bm25 = float(bm25.max()) if bm25.size > 0 else 0.0
+            if max_bm25 > 0.0:
+                dense_scores = dense_scores + 0.12 * (bm25 / max_bm25)
+
+        hop_pool = index.gather_top_k(row_ids, dense_scores, max(n_results * 4, 20))
+        if depth >= 1 and index.summary_ids:
+            sum_idx = index.resolve_summary_indices(max_level=depth, filters=h_filters)
+            sum_rows, sum_scores = index.score_summaries(hop_q_vec, candidate_indices=sum_idx)
+            sum_hits = index.gather_top_k(
+                sum_rows, sum_scores, max(3, min(n_results, 6)), is_summary=True
+            )
+            allowed_set = {int(i) for i in cand_idx} if cand_idx is not None else None
+            hop_pool.extend(
+                _expand_summary_leaves_in_memory(index, sum_hits[:3], hop_q_vec, allowed_set)
+            )
         hop_lists.append(_merge_candidates(hop_pool, hop_specs, hop_idents, keywords, doc_map))
 
     # Interleave top hits round-robin (preferring distinct documents on pass 1).
+    limit = n_results if not rerank_active else max(n_results * 3, 16)
     interleaved: list[dict[str, Any]] = []
     seen_chunks: set[str] = set()
     seen_docs_first_pass: set[str] = set()
@@ -621,8 +744,8 @@ def retrieve_adaptive(
             if did:
                 seen_docs_first_pass.add(did)
             interleaved.append(item)
-            if len(interleaved) >= n_results:
-                return interleaved
+            if len(interleaved) >= limit:
+                return _finalize(interleaved)
 
     max_len = max((len(h) for h in hop_lists), default=0)
     for rank_idx in range(max_len):
@@ -634,17 +757,17 @@ def retrieve_adaptive(
             if cid and cid not in seen_chunks:
                 seen_chunks.add(cid)
                 interleaved.append(item)
-                if len(interleaved) >= n_results:
-                    return interleaved
+                if len(interleaved) >= limit:
+                    return _finalize(interleaved)
 
     for item in global_ranked:
         cid = str(item.get("chunk_id") or "")
         if cid and cid not in seen_chunks:
             seen_chunks.add(cid)
             interleaved.append(item)
-            if len(interleaved) >= n_results:
+            if len(interleaved) >= limit:
                 break
-    return interleaved[:n_results]
+    return _finalize(interleaved)
 
 
 __all__ = [
