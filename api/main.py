@@ -29,7 +29,18 @@ from api.uploads import router as uploads_router
 from config import settings
 from db.logger import init_db, mark_stale_uploads_failed
 from embeddings import active_provider, collection_name, embed_text, embedding_dim
-from indexing.pipeline import build_tree, existing_document_ids, index_document, persist_tree_nodes
+from indexing.config import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_MIN_CLUSTER_SIZE,
+)
+from indexing.pipeline import (
+    build_tree,
+    existing_document_ids,
+    index_document,
+    persist_tree_nodes,
+    verify_tree_invariants,
+)
 from logging_config import configure_logging
 from vector_store import ChromaVectorStore
 from version import __version__
@@ -119,11 +130,20 @@ def _get_cached_llm_client(target_app: FastAPI) -> Any | None:
     return _init_llm_state(target_app)
 
 
-#: Upload-specific chunking. Smaller than the indexing default so freshly
-#: uploaded PDFs produce useful leaf granularity without a re-index.
-UPLOAD_CHUNK_SIZE_TOKENS = 200
-UPLOAD_CHUNK_OVERLAP_TOKENS = 20
-UPLOAD_CLUSTER_SIZE = 4
+#: Upload chunking uses the central indexing defaults so /index (multipart),
+#: /index (JSON), /api/files, and scripts/index_sample_corpus.py stay identical.
+UPLOAD_CHUNK_SIZE_TOKENS = DEFAULT_CHUNK_SIZE
+UPLOAD_CHUNK_OVERLAP_TOKENS = DEFAULT_CHUNK_OVERLAP
+UPLOAD_CLUSTER_SIZE = DEFAULT_MIN_CLUSTER_SIZE
+
+
+def _parse_replace_flag(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
 
 # MODULE_REGISTRY is re-exported from api.query_runner for backwards compatibility
 __all__ = ["MODULE_REGISTRY", "app"]
@@ -388,13 +408,17 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
 
         all_nodes: list[Any] = []
         document_ids: list[str] = []
+        replace = _parse_replace_flag(request.query_params.get("replace")) or _parse_replace_flag(
+            form.get("replace")
+        )
         taken = existing_document_ids()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
             for uf in upload_files:
                 assert uf.filename is not None
-                doc_id = _unique_document_id(_sanitize_document_id(uf.filename), taken)
+                sanitized = _sanitize_document_id(uf.filename)
+                doc_id = sanitized if replace else _unique_document_id(sanitized, taken)
                 taken.add(doc_id)
                 document_ids.append(doc_id)
 
@@ -452,6 +476,7 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
                     raise HTTPException(
                         status_code=422, detail=f"No chunks generated for {uf.filename}"
                     )
+                verify_tree_invariants(nodes)
                 all_nodes.extend(nodes)
 
             if not all_nodes:
@@ -459,7 +484,7 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
                     status_code=422, detail="No nodes generated from uploaded files"
                 )
 
-            persist_tree_nodes(all_nodes)
+            persist_tree_nodes(all_nodes, replace=replace)
 
         total_chunks = sum(1 for n in all_nodes if n.level == 0)
         return {
@@ -488,12 +513,20 @@ async def index_document_endpoint(request: Request) -> dict[str, Any]:
     if not isinstance(document_id, str) or not document_id.strip():
         raise HTTPException(status_code=422, detail="document_id must be a non-empty string")
 
-    safe_doc_id = _unique_document_id(
-        _sanitize_document_id(document_id),
-        existing_document_ids(),
+    replace = _parse_replace_flag(request.query_params.get("replace")) or _parse_replace_flag(
+        payload.get("replace")
+    )
+    sanitized_doc_id = _sanitize_document_id(document_id)
+    safe_doc_id = (
+        sanitized_doc_id
+        if replace
+        else _unique_document_id(
+            sanitized_doc_id,
+            existing_document_ids(),
+        )
     )
 
-    nodes = index_document(raw_text, document_id=safe_doc_id, source=source)
+    nodes = index_document(raw_text, document_id=safe_doc_id, source=source, replace=replace)
     return {
         "document_id": safe_doc_id,
         "nodes_indexed": len(nodes),

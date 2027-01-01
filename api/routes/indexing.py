@@ -36,7 +36,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 
 from api.document_id import _sanitize_document_id, _unique_document_id
 from indexing.builder import build_documents
@@ -96,6 +96,10 @@ async def index_documents(
         list[UploadFile] | None, File(description="One or more .pdf or .docx files")
     ] = None,
     file: Annotated[UploadFile | None, File(description="Single file alias")] = None,
+    replace: Annotated[
+        bool,
+        Query(description="Replace existing nodes for matching sanitized document_ids"),
+    ] = False,
 ) -> dict:
     """Ingest uploaded documents into the hierarchical tree + vector store."""
     # Support both `files` (multiple) and `file` (single) field names, and also
@@ -129,7 +133,8 @@ async def index_documents(
 
             for upload in upload_files:
                 assert upload.filename is not None
-                document_id = _unique_document_id(_sanitize_document_id(upload.filename), taken)
+                sanitized = _sanitize_document_id(upload.filename)
+                document_id = sanitized if replace else _unique_document_id(sanitized, taken)
                 taken.add(document_id)
                 document_ids.append(document_id)
 
@@ -182,7 +187,7 @@ async def index_documents(
                     status_code=422, detail="No nodes generated from uploaded files"
                 )
 
-            persist_tree_nodes(all_nodes, store)
+            persist_tree_nodes(all_nodes, store, replace=replace)
 
     except HTTPException:
         raise

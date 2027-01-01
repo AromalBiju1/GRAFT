@@ -350,6 +350,46 @@ class ChromaVectorStoreTests(unittest.TestCase):
             ver_after_write,
         )
 
+    def test_delete_by_document_id_removes_only_target_and_invalidates_cache(self) -> None:
+        self.store.insert_many(
+            [
+                {
+                    "chunk_id": "a_l0",
+                    "document_id": "doc_a",
+                    "text": "Doc A leaf",
+                    "embedding": [1.0, 0.0],
+                    "metadata": {"level": 0},
+                },
+                {
+                    "chunk_id": "a_l2",
+                    "document_id": "doc_a",
+                    "text": "Doc A old root",
+                    "embedding": [0.9, 0.1],
+                    "metadata": {"level": 2},
+                },
+                {
+                    "chunk_id": "b_l0",
+                    "document_id": "doc_b",
+                    "text": "Doc B leaf",
+                    "embedding": [0.0, 1.0],
+                    "metadata": {"level": 0},
+                },
+            ]
+        )
+        # Warm dense cache before deleting.
+        self.assertEqual(self.store.list_document_ids(), {"doc_a", "doc_b"})
+        self.assertEqual(self.store.max_level(), 2)
+
+        self.store.delete_by_document_id("doc_a")
+
+        self.assertEqual(self.store.list_document_ids(), {"doc_b"})
+        self.assertEqual(self.store.max_level(), 0)
+        self.assertEqual(self.store.query([1.0, 0.0], filters={"document_id": "doc_a"}), [])
+        self.assertEqual(
+            [r["chunk_id"] for r in self.store.query([0.0, 1.0], n_results=5)],
+            ["b_l0"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
